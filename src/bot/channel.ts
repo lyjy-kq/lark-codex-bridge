@@ -10,7 +10,6 @@ import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/m
 import {
   buildAgentPrompt,
   type BridgePromptInteractiveCard,
-  type BridgePromptMention,
   type BridgePromptQuotedMessage,
   type BridgePromptTopicMessage,
 } from '../agent/prompt';
@@ -34,6 +33,11 @@ import {
   getAgentStopGraceMs,
   getCotMessages,
   getMaxConcurrentRuns,
+  getMaxMessageChars,
+  getMaxPendingMessages,
+  getMaxPromptChars,
+  getMaxOutputChars,
+  getOutputThrottleMs,
   getMessageReplyMode,
   getRunIdleTimeoutMs,
   getShowToolCalls,
@@ -52,13 +56,16 @@ import { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
+import type { ProjectStore } from '../project/store';
+import type { ProjectRoute } from '../project/types';
 import { ActiveRuns, type RunHandle } from './active-runs';
 import { ChatModeCache, type ChatMode } from './chat-mode-cache';
 import { handleCommentMention } from './comments';
-import { recordRunSessionEvent, startRunFlow } from './run-flow';
+import { recordRunSessionEvent, recordRunSummary, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
+import { MessageIdDeduper } from './message-id-deduper';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
@@ -75,13 +82,6 @@ import {
 const DEBOUNCE_MS = 600;
 const STREAM_TERMINAL_GRACE_MS = 3000;
 const REACTION_CLEANUP_GRACE_MS = 1000;
-
-const BRIDGE_AGENT_INSTRUCTIONS = [
-  '你在 bridge 进程中运行，普通 lark-cli 会继承 LARK_CHANNEL=1 并进入 bridge-bound 模式。',
-  '不要 unset LARK_CHANNEL / LARK_CHANNEL_HOME / LARK_CHANNEL_PROFILE / LARKSUITE_CLI_CONFIG_DIR，也不要用 env -u LARK_CHANNEL 绕回本机普通配置。',
-  'Codex bridge 默认使用 danger-full-access 对齐 Claude bridge 的 bypassPermissions 行为，因此 lark-cli 应能像用户本机终端一样访问 keychain。',
-  '如果提示 lark-channel context detected but not bound，停止当前操作并请用户重启 bridge 或运行 bridge doctor/preflight；不要改用普通 profile，不要自行 bind，也不要直接读取 config.json 里的账号或密钥。',
-];
 
 // Lark SDK logs API errors at error level even when the caller catches them.
 // These specific codes are EXPECTED in our flow (wiki-node lookup that
@@ -174,8 +174,11 @@ export interface StartChannelDeps {
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
+  /** 可选项目注册表；启用后群聊普通消息必须绑定项目。 */
+  projectStore?: ProjectStore;
   controls: Controls;
-  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'>;
+  appPaths?: Pick<AppPaths, 'secretsFile' | 'keystoreSaltFile' | 'mediaDir'> &
+    Partial<Pick<AppPaths, 'messageIdsFile'>>;
 }
 
 export async function startChannel(deps: StartChannelDeps): Promise<BridgeChannel> {
@@ -204,6 +207,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         nonceStore: callbackNonceStore,
       })
     : undefined;
+  const messageIdDeduper = new MessageIdDeduper(deps.appPaths?.messageIdsFile);
+  await messageIdDeduper.load();
   const activePolicyFingerprints = new Map<string, string>();
   // Per-scope record of the model used on the last run, so a `/config` model
   // switch can inject a one-time "model changed" note into the next (resumed)
@@ -248,7 +253,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     // the normalizer drops (e.g. action.form_value on CardKit 2.0 form submits).
     includeRawEvent: true,
     outbound: {
-      streamThrottleMs: 400,
+      streamThrottleMs: getOutputThrottleMs(cfg),
     },
     // SDK 1.65.0-alpha.3+ knobs.
     wsConfig: {
@@ -262,8 +267,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     // Per-request REST timeout — without a cap a slow API can hang the
     // event-handling thread.
     httpTimeoutMs: 30_000,
-    // Route WS + REST through HTTPS_PROXY / HTTP_PROXY when set (no-op otherwise).
-    respectProxyEnv: true,
+    // 默认不继承系统代理，避免本机代理不可用时将飞书请求转发为 502。
+    // 如确实需要代理，可由调用方在 SDK 层显式配置自定义 agent。
+    respectProxyEnv: false,
   };
 
   const channel = createLarkChannel(opts);
@@ -274,7 +280,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // unblock arms a fresh quiet-window timer. Net effect: at most one run per
   // chat in flight, and everything sent during a run merges into the next
   // batch (only flushed once 600ms of silence has passed *after* the run).
+  const overflowNotifiedScopes = new Set<string>();
   const pending = new PendingQueue(DEBOUNCE_MS, (scope, batch) => {
+    overflowNotifiedScopes.delete(scope);
     const firstMsg = batch[0];
     if (!firstMsg) return;
     pending.block(scope);
@@ -307,6 +315,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           sessions,
           sessionCatalog,
           workspaces,
+          projectStore: deps.projectStore,
           media,
           batch,
           controls,
@@ -324,13 +333,17 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         log.info('flush', 'end');
       }
     });
-  });
+  }, { maxMessages: () => getMaxPendingMessages(controls.cfg) });
 
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
 
   channel.on({
     message: async (msg) => {
+      if (!messageIdDeduper.claim(msg.messageId)) {
+        log.info('intake', 'duplicate-message', { msgId: msg.messageId, chatId: msg.chatId });
+        return;
+      }
       await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
           channel,
@@ -338,6 +351,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           sessions,
           sessionCatalog,
           workspaces,
+          projectStore: deps.projectStore,
           activeRuns,
           pending,
           msg,
@@ -346,6 +360,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           logThreadModeOverride,
           executor,
           pool,
+          overflowNotifiedScopes,
         }),
       ).catch((err) => log.fail('intake', err));
     },
@@ -359,6 +374,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           evt,
           sessions,
           sessionCatalog,
+          projectStore: deps.projectStore,
           workspaces,
           activeRuns,
           agent,
@@ -478,6 +494,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         sessionCatalog?.flush(),
         callbackNonceStore?.flush(),
         workspaces.flush(),
+        deps.projectStore?.flush(),
+        messageIdDeduper.flush(),
       ]);
       if (stopAllResult.status === 'rejected') {
         log.fail('disconnect', stopAllResult.reason, { step: 'stopAll' });
@@ -569,6 +587,8 @@ interface IntakeDeps {
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
+  /** 项目注册表，用于构造命令上下文和限制群聊路由。 */
+  projectStore?: ProjectStore;
   activeRuns: ActiveRuns;
   pending: PendingQueue;
   msg: NormalizedMessage;
@@ -577,6 +597,8 @@ interface IntakeDeps {
   logThreadModeOverride: LogThreadModeOverride;
   executor: RunExecutor;
   pool: ProcessPool;
+  /** 已提示过队列溢出的 scope，避免每条消息重复发送提示。 */
+  overflowNotifiedScopes: Set<string>;
 }
 
 type LogThreadModeOverride = (input: {
@@ -592,6 +614,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     sessions,
     sessionCatalog,
     workspaces,
+    projectStore,
     activeRuns,
     pending,
     msg,
@@ -600,7 +623,23 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     logThreadModeOverride,
     executor,
     pool,
+    overflowNotifiedScopes,
   } = deps;
+  const maxMessageChars = getMaxMessageChars(controls.cfg);
+  if (msg.content.length > maxMessageChars) {
+    log.warn('intake', 'message-too-large', {
+      chatId: msg.chatId,
+      msgId: msg.messageId,
+      chars: msg.content.length,
+      maxMessageChars,
+    });
+    await channel.send(
+      msg.chatId,
+      { markdown: `这条消息太长（${msg.content.length} 字符），当前上限为 ${maxMessageChars}。请拆分后重试。` },
+      { replyTo: msg.messageId, ...(msg.threadId ? { replyInThread: true } : {}) },
+    );
+    return;
+  }
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
@@ -672,15 +711,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
-  // Group-mention policy. p2p is always unrestricted; in groups (regular and
-  // topic) we drop messages that don't @bot when the user has opted into the
-  // quiet-by-default behavior. A per-chat override (set from /config's group
-  // picker) takes priority over the global setting, so one group can respond
-  // to everything while others stay @-only (or vice versa). Slash commands are
-  // NOT exempt — the user chose strict mode so the group stays uniformly quiet
-  // unless mentioned. @全员 is already filtered by SDK
-  // (`respondToMentionAll: false`), so any event reaching here is either
-  // targeted or undirected chatter.
+  // 群聊默认接收所有消息；单群 @覆盖仍可切换为仅响应 @bot。@全员由 SDK
+  // (`respondToMentionAll: false`) 过滤，因此不会因为全员提醒触发运行。
   if (
     msg.chatType !== 'p2p' &&
     requireMentionForChat(controls.profileConfig, controls.cfg, msg.chatId) &&
@@ -707,6 +739,12 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
+  const commandProjectResolution = projectStore
+    ? await projectStore.resolveScope(scope)
+    : undefined;
+  const commandProjectRoute = commandProjectResolution?.ok
+    ? commandProjectResolution.route
+    : undefined;
   const handled = await tryHandleCommand({
     channel,
     msg: emsg,
@@ -724,10 +762,14 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       workspaces,
       controls,
       access: accessDecision,
+      projectRoute: commandProjectRoute,
     }),
     runExecutor: executor,
     processPool: pool,
     controls,
+    projectStore,
+    projectRoute: commandProjectRoute,
+    projectResolution: commandProjectResolution,
   });
   if (handled) {
     const dropped = pending.cancel(scope);
@@ -735,8 +777,19 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
-  const size = pending.push(scope, emsg);
-  log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
+  const queued = pending.tryPush(scope, emsg);
+  if (!queued.accepted) {
+    if (!overflowNotifiedScopes.has(scope)) {
+      overflowNotifiedScopes.add(scope);
+      await channel.send(
+        msg.chatId,
+        { markdown: `当前会话待处理消息已达到上限（${queued.size} 条），请稍后再发送。` },
+        { replyTo: msg.messageId, ...(threadId ? { replyInThread: true } : {}) },
+      ).catch((err) => log.warn('intake', 'queue-overflow-hint-failed', { error: String(err) }));
+    }
+    return;
+  }
+  log.info('intake', 'queued', { scope, queueSize: queued.size, debounceMs: DEBOUNCE_MS });
 }
 
 interface RunBatchDeps {
@@ -745,6 +798,8 @@ interface RunBatchDeps {
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
+  /** 项目注册表，用于解析项目目录和角色 thread。 */
+  projectStore?: ProjectStore;
   media: MediaCache;
   batch: NormalizedMessage[];
   controls: Controls;
@@ -763,6 +818,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     sessions,
     sessionCatalog,
     workspaces,
+    projectStore,
     media,
     batch,
     controls,
@@ -777,9 +833,38 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const firstMsg = batch[0];
   const lastMsg = batch[batch.length - 1];
   if (!firstMsg || !lastMsg) return;
-
   const chatId = firstMsg.chatId;
   const threadId = firstMsg.threadId;
+
+  const projectResolution = projectStore
+    ? await projectStore.resolveScope(scope)
+    : { ok: true as const };
+  if (!projectResolution.ok) {
+    await channel.send(
+      firstMsg.chatId,
+      { markdown: projectResolution.userVisible },
+      {
+        replyTo: lastMsg.messageId,
+        ...(mode === 'topic' && threadId ? { replyInThread: true } : {}),
+      },
+    );
+    return;
+  }
+  const projectRoute: ProjectRoute | undefined = projectResolution.route;
+  if (projectStore && mode !== 'p2p' && !projectRoute) {
+    await channel.send(
+      firstMsg.chatId,
+      {
+        markdown:
+          '当前群尚未绑定项目，普通消息不会启动 Codex。请管理员执行 `/project bind <项目名>`。',
+      },
+      {
+        replyTo: lastMsg.messageId,
+        ...(mode === 'topic' && threadId ? { replyInThread: true } : {}),
+      },
+    );
+    return;
+  }
 
   const resourceItems = batch.flatMap((m) =>
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
@@ -874,6 +959,16 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     channel.botIdentity,
     extraInstructions,
   );
+  const maxPromptChars = getMaxPromptChars(controls.cfg);
+  if (prompt.length > maxPromptChars) {
+    log.warn('prompt', 'too-large', { scope, chars: prompt.length, maxPromptChars });
+    await channel.send(
+      chatId,
+      { markdown: `本次请求内容过长（${prompt.length} 字符），当前上限为 ${maxPromptChars}。请拆分任务后重试。` },
+      { replyTo: lastMsg.messageId, ...(mode === 'topic' && threadId ? { replyInThread: true } : {}) },
+    );
+    return;
+  }
   log.info('prompt', 'built', {
     promptChars: prompt.length,
     quotes: quotes.length,
@@ -923,6 +1018,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     sessionCatalog,
     workspaces,
     executor,
+    projectRoute,
+    projectStore,
     now: Date.now(),
     stopGraceMs: getAgentStopGraceMs(controls.cfg),
     observability: {
@@ -960,6 +1057,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       capability,
       policy: flow.policy,
       event: evt,
+      projectRoute,
+      projectStore,
     });
     if (evt.type === 'system' && evt.sessionId) {
       log.info('session', 'set', { sessionId: evt.sessionId });
@@ -978,6 +1077,18 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       log.info('session', 'set-thread', { threadId: evt.threadId });
     }
   };
+  const recordSummary = (state: RunState): void => {
+    recordRunSummary({
+      scopeId: scope,
+      sessions,
+      sessionCatalog,
+      capability,
+      policy: flow.policy,
+      summary: summarizeRunState(state),
+      projectRoute,
+      projectStore,
+    });
+  };
 
   // Resolve idle-timeout for this run: scope override (on SessionEntry) wins
   // over global default (preferences). 0 / undefined = no watchdog.
@@ -993,6 +1104,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   }
 
   const replyMode = getMessageReplyMode(controls.cfg);
+  const outputBudget = (): number => getMaxOutputChars(controls.cfg);
   log.info('flush', 'reply-mode', { mode: replyMode });
   const cotMessages = getCotMessages(controls.cfg);
   const cotEnabled = cotMessages !== 'off';
@@ -1050,6 +1162,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           scope,
           idleTimeoutMs,
           recordSession,
+          recordSummary,
+          outputBudget,
           async () => {},
         );
         await cotDone;
@@ -1106,6 +1220,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         scope,
         idleTimeoutMs,
         recordSession,
+        recordSummary,
+        outputBudget,
         async (state) => {
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
@@ -1171,6 +1287,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         scope,
         idleTimeoutMs,
         recordSession,
+        recordSummary,
+        outputBudget,
         async (state) => {
           latestState = state;
           if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
@@ -1219,6 +1337,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         scope,
         idleTimeoutMs,
         recordSession,
+        recordSummary,
+        outputBudget,
         async () => {},
       );
       await sendFinalReply({
@@ -1495,6 +1615,206 @@ function outboundLogFields(
 }
 
 /**
+ * 将运行状态压缩为可持久化的短摘要。
+ *
+ * 优先保留 Codex 的最终回答；没有最终回答时保留已经输出的文本和终止
+ * 状态。摘要用于重启后的诊断，不应成为完整会话历史或敏感输出的副本。
+ */
+function summarizeRunState(state: RunState): string {
+  const terminal =
+    state.terminal === 'done'
+      ? '已完成'
+      : state.terminal === 'interrupted'
+        ? '已中断'
+        : state.terminal === 'idle_timeout'
+          ? '已超时'
+          : state.terminal === 'error'
+            ? '失败'
+            : '未完成';
+  const answer = state.finalText?.trim() || renderText({ ...state, footer: null }).trim();
+  const body = answer || state.errorMsg?.trim() || '无可见输出';
+  return `状态：${terminal}；${body}`.slice(0, 1_000);
+}
+
+/**
+ * 限制单次运行保留在内存和飞书输出状态中的字符数。
+ *
+ * 最终回答优先于过程文本，过程中的工具输出和思考内容共享同一预算，
+ * 防止长命令输出或异常代理无限追加字符串并拖垮桥接器。
+ */
+function limitRunStateOutput(state: RunState, maxChars: number): RunState {
+  let remaining = Math.max(1_024, Math.floor(maxChars));
+  const take = (value: string): string => {
+    if (value.length <= remaining) {
+      remaining -= value.length;
+      return value;
+    }
+    if (remaining <= 1) {
+      remaining = 0;
+      return '';
+    }
+    const result = `${value.slice(0, remaining - 1)}…`;
+    remaining = 0;
+    return result;
+  };
+
+  const finalText = state.finalText === undefined ? undefined : take(state.finalText);
+  const blocks = state.blocks.map((block) => {
+    if (block.kind === 'text') {
+      return { ...block, content: take(block.content) };
+    }
+    return {
+      ...block,
+      tool: {
+        ...block.tool,
+        ...(block.tool.output !== undefined ? { output: take(block.tool.output) } : {}),
+      },
+    };
+  });
+  const reasoning = {
+    ...state.reasoning,
+    content: take(state.reasoning.content),
+  };
+  const errorMsg = state.errorMsg === undefined ? undefined : take(state.errorMsg);
+
+  const limited = {
+    ...state,
+    blocks,
+    reasoning,
+    ...(finalText !== undefined ? { finalText } : {}),
+    ...(errorMsg !== undefined ? { errorMsg } : {}),
+  };
+  const visibleLimited = fitVisibleTextBudget(limited, remaining + consumedOutputChars(limited));
+  return fitRenderedCardToolBudget(visibleLimited, Math.max(1_024, Math.floor(maxChars)));
+}
+
+/** 统计已经写入运行状态的输出字段字符数。 */
+function consumedOutputChars(state: RunState): number {
+  return (
+    (state.finalText?.length ?? 0) +
+    state.blocks.reduce(
+      (total, block) =>
+        total +
+        (block.kind === 'text' ? block.content.length : block.tool.output?.length ?? 0),
+      0,
+    ) +
+    state.reasoning.content.length +
+    (state.errorMsg?.length ?? 0)
+  );
+}
+
+/**
+ * 让最终渲染文本也服从输出预算。
+ *
+ * 状态字段预算不包含 markdown 页脚、错误提示和工具摘要等渲染结构，
+ * 因此必须在状态截断后再次检查 renderText。只裁剪可见文本或移除过多
+ * 工具摘要，不改变 Codex 最终回答字段，避免发送内容突破配置上限。
+ */
+function fitVisibleTextBudget(state: RunState, maxChars: number): RunState {
+  let next = state;
+  const budget = Math.max(1_024, Math.floor(maxChars));
+  if (renderText(next).length <= budget) return next;
+
+  const blocks = [...next.blocks];
+  for (let index = blocks.length - 1; index >= 0 && renderText(next).length > budget; index -= 1) {
+    const block = blocks[index];
+    if (!block || block.kind !== 'text' || !block.content) continue;
+    const excess = renderText(next).length - budget;
+    const targetLength = Math.max(0, block.content.length - excess);
+    blocks[index] = { ...block, content: clipOutput(block.content, targetLength) };
+    next = { ...next, blocks };
+  }
+
+  for (let index = blocks.length - 1; index >= 0 && renderText(next).length > budget; index -= 1) {
+    if (blocks[index]?.kind !== 'tool') continue;
+    blocks.splice(index, 1);
+    next = { ...next, blocks };
+  }
+
+  if (next.errorMsg && renderText(next).length > budget) {
+    const excess = renderText(next).length - budget;
+    next = {
+      ...next,
+      errorMsg: clipOutput(next.errorMsg, Math.max(0, next.errorMsg.length - excess)),
+    };
+  }
+  return next;
+}
+
+/** 将单个输出字段截断到指定长度，并尽量保留开头上下文。 */
+function clipOutput(value: string, maxChars: number): string {
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (value.length <= limit) return value;
+  if (limit <= 1) return limit === 1 ? '…' : '';
+  return `${value.slice(0, limit - 1)}…`;
+}
+
+/**
+ * 让卡片工具面板的格式化文本服从同一字符预算。
+ *
+ * 工具输出在卡片中会附加标题、代码围栏和错误标记，原始字段长度即使
+ * 未超限，渲染后的 markdown 仍可能超限。逐个工具使用二分搜索，保留
+ * 当前预算允许的最长输出，并避免为固定格式预留不准确的魔数。
+ */
+function fitRenderedCardToolBudget(state: RunState, maxChars: number): RunState {
+  let next = state;
+  const budget = Math.max(1_024, Math.floor(maxChars));
+  for (let index = 0; index < next.blocks.length; index += 1) {
+    const block = next.blocks[index];
+    if (block?.kind !== 'tool' || block.tool.output === undefined) continue;
+    const original = block.tool.output;
+    if (maxCardTextFieldLength(next) <= budget) break;
+    let low = 0;
+    let high = original.length;
+    let best = '';
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      const candidateBlocks = [...next.blocks];
+      candidateBlocks[index] = {
+        ...block,
+        tool: { ...block.tool, output: clipOutput(original, middle) },
+      };
+      const candidate = { ...next, blocks: candidateBlocks };
+      if (maxCardTextFieldLength(candidate) <= budget) {
+        const candidateBlock = candidateBlocks[index];
+        best = candidateBlock?.kind === 'tool' ? candidateBlock.tool.output ?? '' : '';
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    const updatedBlocks = [...next.blocks];
+    updatedBlocks[index] = {
+      ...block,
+      tool: { ...block.tool, output: best },
+    };
+    next = { ...next, blocks: updatedBlocks };
+  }
+  return next;
+}
+
+/** 取得卡片所有可见字符串字段的最大长度。 */
+function maxCardTextFieldLength(state: RunState): number {
+  return maxTextFieldLength(renderCard(state));
+}
+
+/** 递归计算任意卡片对象中的最长字符串字段。 */
+function maxTextFieldLength(value: unknown): number {
+  if (typeof value === 'string') return value.length;
+  if (Array.isArray(value)) {
+    let maximum = 0;
+    for (const item of value) maximum = Math.max(maximum, maxTextFieldLength(item));
+    return maximum;
+  }
+  if (!value || typeof value !== 'object') return 0;
+  let maximum = 0;
+  for (const item of Object.values(value as Record<string, unknown>)) {
+    maximum = Math.max(maximum, maxTextFieldLength(item));
+  }
+  return maximum;
+}
+
+/**
  * Drive the agent's event stream into a stateful RunState, calling `flush`
  * on every state transition. Used by both card and markdown reply modes —
  * the only difference between the two is what `flush` does with the state.
@@ -1505,6 +1825,8 @@ async function processAgentStream(
   scope: string,
   idleTimeoutMs: number | undefined,
   recordSession: (event: AgentEvent) => void,
+  recordSummary: (state: RunState) => void,
+  outputBudget: () => number,
   flush: (state: RunState) => Promise<void>,
 ): Promise<RunState> {
   const runStart = Date.now();
@@ -1543,6 +1865,7 @@ async function processAgentStream(
   };
   armOrPauseIdle();
 
+  let streamError: unknown;
   try {
     for await (const evt of events) {
       if (handle.interrupted) break;
@@ -1583,7 +1906,7 @@ async function processAgentStream(
 
       const prevTerminal = state.terminal;
       const prevFooter = state.footer;
-      state = reduce(state, evt);
+      state = limitRunStateOutput(reduce(state, evt), outputBudget());
       if (state.footer !== prevFooter || state.terminal !== prevTerminal) {
         log.info('card', 'transition', { footer: state.footer, terminal: state.terminal });
       }
@@ -1592,6 +1915,17 @@ async function processAgentStream(
       // versions don't close stdout immediately after the result event, which
       // would leave the for-await waiting forever otherwise.
       if (state.terminal !== 'running') break;
+    }
+  } catch (err) {
+    streamError = err;
+    log.fail('agent', err, { scope, step: 'event-stream' });
+    if (state.terminal === 'running') {
+      const message = err instanceof Error ? err.message : String(err);
+      state = reduce(state, {
+        type: 'error',
+        message: message.slice(0, 4_096),
+        terminationReason: 'failed',
+      });
     }
   } finally {
     if (timer) clearTimeout(timer);
@@ -1612,9 +1946,17 @@ async function processAgentStream(
   }
   log.info('card', 'final', { scope, terminal: state.terminal, interrupted: handle.interrupted });
   reportMetric('run_e2e_ms', Date.now() - runStart, { terminal: state.terminal });
-  await flush(state);
+  state = limitRunStateOutput(state, outputBudget());
+  try {
+    await flush(state);
+  } finally {
+    recordSummary(state);
+  }
   if (handle.interrupted) {
     await handle.run.stop();
+  }
+  if (streamError) {
+    log.warn('agent', 'event-stream-recovered', { scope });
   }
   return state;
 }
@@ -1767,12 +2109,11 @@ function buildPrompt(
   // When the debounce window merged messages (possibly from several senders —
   // common in bot-at-bot group chats), annotate each segment with its sender
   // so the agent can tell who said what. Single-message batches stay verbatim.
-  const annotate = batch.length > 1;
   const texts = batch
     .map((m) => {
       const text = stripAttachmentRefs(m.content, fileKeys).trim();
       if (!text) return '';
-      return annotate ? `${senderAnnotation(m)} ${text}` : text;
+      return text;
     })
     .filter(Boolean);
   const userPart =
@@ -1782,70 +2123,23 @@ function buildPrompt(
         ? '请看下面的附件。'
         : '（对方发来一条没有正文的消息——通常是只 @ 了你的唤醒（ping）。请简短回应。）';
 
-  const senderType = senderTypeOf(first);
-  const mentions = mergeMentions(batch);
-
   return buildAgentPrompt({
     context: {
       chatId: first.chatId,
       chatType: first.chatType,
       senderId: first.senderId,
       ...(first.senderName ? { senderName: first.senderName } : {}),
-      ...(senderType ? { senderType } : {}),
-      ...(botIdentity?.openId ? { botOpenId: botIdentity.openId } : {}),
-      ...(mentions.length > 0 ? { mentions } : {}),
       ...(first.threadId ? { threadId: first.threadId } : {}),
       messageIds: batch.map((m) => m.messageId),
       source: 'im',
     },
-    instructions:
-      extraInstructions && extraInstructions.length > 0
-        ? [...BRIDGE_AGENT_INSTRUCTIONS, ...extraInstructions]
-        : BRIDGE_AGENT_INSTRUCTIONS,
+    instructions: extraInstructions,
     userInput: userPart,
     ...(topicContext.length > 0 ? { topicContext: topicContext.map(toPromptTopicMessage) } : {}),
     quotedMessages: quotes.map(toPromptQuote),
     interactiveCards: batch.map(toPromptInteractiveCard).filter(isDefined),
     attachments: attachments.map(toPromptAttachment),
   });
-}
-
-/**
- * Classify the sender as human or bot from the raw Feishu event
- * (`sender.sender_type`: 'user' = human, 'app' = bot). The normalizer drops
- * this field, so read it off `msg.raw` (`includeRawEvent: true` above).
- * Unknown / missing values return undefined — omit rather than guess.
- */
-function senderTypeOf(msg: NormalizedMessage): 'user' | 'bot' | undefined {
-  const raw = msg.raw as { sender?: { sender_type?: unknown } } | undefined;
-  const senderType = raw?.sender?.sender_type;
-  if (senderType === 'user') return 'user';
-  if (senderType === 'app' || senderType === 'bot') return 'bot';
-  return undefined;
-}
-
-function senderAnnotation(msg: NormalizedMessage): string {
-  const name = msg.senderName ?? msg.senderId;
-  const type = senderTypeOf(msg);
-  return type ? `[${name} (${type})]:` : `[${name}]:`;
-}
-
-function mergeMentions(batch: NormalizedMessage[]): BridgePromptMention[] {
-  const seen = new Set<string>();
-  const out: BridgePromptMention[] = [];
-  for (const msg of batch) {
-    for (const mention of msg.mentions ?? []) {
-      const dedupeKey = mention.openId ?? `${mention.name ?? ''}:${mention.key}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      out.push({
-        ...(mention.openId ? { openId: mention.openId } : {}),
-        ...(mention.name ? { name: mention.name } : {}),
-        ...(mention.isBot !== undefined ? { isBot: mention.isBot } : {}),
-      });
-    }
-  }
-  return out;
 }
 
 function replyQuoteTargetForMessage(

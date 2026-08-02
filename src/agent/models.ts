@@ -35,7 +35,7 @@ const CLAUDE_MODELS: ModelOption[] = [
   { value: 'opusplan', label: 'Opus Plan（规划用 Opus，执行用 Sonnet）' },
 ];
 
-/** Codex CLI models. Forwarded to `codex exec --model`. */
+/** Codex app-server 可用模型；具体模型 ID 会通过 thread 设置请求传递。 */
 const CODEX_MODELS: ModelOption[] = [
   { value: DEFAULT_MODEL, label: '跟随默认（不指定）' },
   { value: 'gpt-5-codex', label: 'GPT-5 Codex' },

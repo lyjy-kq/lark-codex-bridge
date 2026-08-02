@@ -11,7 +11,9 @@ import { createTmpProfile, type TmpProfile } from '../../helpers/tmp-profile.js'
 
 const sdkMock = vi.hoisted(() => ({
   channel: undefined as FakeLarkChannel | undefined,
-  createLarkChannel: vi.fn(() => {
+  options: undefined as unknown,
+  createLarkChannel: vi.fn((options: unknown) => {
+    sdkMock.options = options;
     if (!sdkMock.channel) throw new Error('fake channel not configured');
     return sdkMock.channel;
   }),
@@ -67,11 +69,21 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   vi.useRealTimers();
   sdkMock.channel = undefined;
+  sdkMock.options = undefined;
   sdkMock.createLarkChannel.mockClear();
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
 describe('topic message quote handling', () => {
+  /** 验证桥接器默认不继承可能导致飞书请求失败的系统代理。 */
+  it('does not inherit proxy environment variables by default', async () => {
+    const h = await createHarness();
+
+    await startTestBridge(h);
+
+    expect(sdkMock.options).toMatchObject({ respectProxyEnv: false });
+  });
+
   it('does not quote the topic root when a user directly mentions the bot inside the topic', async () => {
     const h = await createHarness();
 
@@ -90,7 +102,8 @@ describe('topic message quote handling', () => {
 
     expect(h.agent.runOptions).toHaveLength(1);
     const prompt = h.agent.runOptions[0]?.prompt ?? '';
-    expect(prompt).toContain('"threadId":"omt_topic"');
+    expect(prompt).toContain('继续说一下');
+    expect(prompt).not.toContain('omt_topic');
     expect(prompt).not.toContain('<quoted_messages>');
     expect(prompt).not.toContain('topic root content');
     expect(h.channel.fetchRawMessage).not.toHaveBeenCalled();
@@ -121,7 +134,8 @@ describe('topic message quote handling', () => {
     await waitFor(() => h.agent.runOptions.length === 1);
 
     const prompt = h.agent.runOptions[0]?.prompt ?? '';
-    expect(prompt).toContain('"threadId":"omt_converted_topic"');
+    expect(prompt).toContain('继续说一下');
+    expect(prompt).not.toContain('omt_converted_topic');
     expect(prompt).not.toContain('<quoted_messages>');
     expect(h.channel.fetchRawMessage).not.toHaveBeenCalled();
     await waitFor(() => h.channel.streams.length === 1);
@@ -160,7 +174,8 @@ describe('topic message quote handling', () => {
 
     expect(h.channel.fetchRawMessage).toHaveBeenCalledWith('om_topic_start');
     const prompt = h.agent.runOptions[0]?.prompt ?? '';
-    expect(prompt).toContain('"threadId":"omt_backfilled"');
+    expect(prompt).toContain('开个新话题');
+    expect(prompt).not.toContain('omt_backfilled');
 
     await waitFor(() => h.channel.streams.length === 1);
     expect(h.channel.streams[0]?.options).toMatchObject({
@@ -246,12 +261,10 @@ describe('topic message quote handling', () => {
       }),
     );
     const prompt = h.agent.runOptions[0]?.prompt ?? '';
-    expect(prompt).toContain('<topic_context>');
     expect(prompt).toContain('the real upstream question');
-    // The triggering message is in the thread list too — it must be excluded so
-    // it isn't duplicated inside topic_context.
-    const topicBlock = prompt.slice(prompt.indexOf('<topic_context>'), prompt.indexOf('</topic_context>'));
-    expect(topicBlock).not.toContain('om_at_in_topic');
+    expect(prompt).toContain('看下这个');
+    expect(prompt).not.toContain('omt_topic');
+    expect(prompt).not.toContain('om_at_in_topic');
   });
 
   it('does not fetch topic context when the topic session already exists', async () => {
@@ -288,7 +301,7 @@ describe('topic message quote handling', () => {
 
     expect(h.channel.rawClient.im.v1.message.list).not.toHaveBeenCalled();
     const prompt = h.agent.runOptions[0]?.prompt ?? '';
-    expect(prompt).not.toContain('<topic_context>');
+    expect(prompt).not.toContain('the real upstream question');
   });
 
   it('does not open a progress stream when the agent produces no content', async () => {
@@ -335,8 +348,11 @@ describe('topic message quote handling', () => {
     expect(h.channel.recallMessage).not.toHaveBeenCalled();
   });
 
-  it('skips a group message that does not mention the bot (requireMention default)', async () => {
-    const h = await createHarness({ chatMode: 'group' });
+  it('runs a group message that does not mention the bot by default', async () => {
+    const h = await createHarness({
+      chatMode: 'group',
+      agentEvents: [{ type: 'done', terminationReason: 'normal' }],
+    });
 
     await startTestBridge(h);
 
@@ -349,10 +365,9 @@ describe('topic message quote handling', () => {
         mentionedBot: false,
       }),
     );
-    // no run should start; give the pipeline a moment to (not) act
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await waitFor(() => h.agent.runOptions.length === 1);
 
-    expect(h.agent.runOptions).toHaveLength(0);
+    expect(h.agent.runOptions).toHaveLength(1);
     expect(h.channel.streams).toHaveLength(0);
     expect(h.channel.recallMessage).not.toHaveBeenCalled();
   });
@@ -378,8 +393,8 @@ describe('topic message quote handling', () => {
     await waitFor(() => h.agent.runOptions.length === 1);
 
     const prompt = h.agent.runOptions[0]?.prompt ?? '';
-    expect(prompt).toContain('<quoted_messages>');
     expect(prompt).toContain('regular quoted content');
+    expect(prompt).not.toContain('om_quote_target');
     expect(h.channel.fetchRawMessage).toHaveBeenCalledWith(
       'om_quote_target',
       expect.objectContaining({ cardContentType: 'user_card_content' }),
@@ -407,8 +422,8 @@ describe('topic message quote handling', () => {
     await waitFor(() => h.agent.runOptions.length === 1);
 
     const prompt = h.agent.runOptions[0]?.prompt ?? '';
-    expect(prompt).toContain('<quoted_messages>');
     expect(prompt).toContain('topic parent content');
+    expect(prompt).not.toContain('om_topic_parent');
     expect(h.channel.fetchRawMessage).toHaveBeenCalledWith(
       'om_topic_parent',
       expect.objectContaining({ cardContentType: 'user_card_content' }),

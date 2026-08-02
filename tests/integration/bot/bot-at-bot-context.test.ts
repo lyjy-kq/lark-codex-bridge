@@ -80,8 +80,8 @@ describe('bot identity injection into the agent adapter', () => {
   });
 });
 
-describe('sender identity in bridge_context', () => {
-  it('marks a bot sender via raw sender_type and injects botOpenId and mentions', async () => {
+describe('conversation prompt boundary', () => {
+  it('does not expose bot sender metadata or mentions to the agent', async () => {
     const h = await createHarness();
     await startTestBridge(h);
 
@@ -100,20 +100,16 @@ describe('sender identity in bridge_context', () => {
     );
     await waitFor(() => h.agent.runOptions.length === 1);
 
-    const context = readSection(h.agent.runOptions[0]?.prompt ?? '', 'bridge_context') as {
-      senderType?: string;
-      botOpenId?: string;
-      mentions?: Array<{ openId?: string; name?: string; isBot?: boolean }>;
-    };
-    expect(context.senderType).toBe('bot');
-    expect(context.botOpenId).toBe('ou_bot');
-    expect(context.mentions).toEqual([
-      { openId: 'ou_bot', name: 'Bridge', isBot: true },
-      { openId: 'ou_human', name: '张三', isBot: false },
-    ]);
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('部署完成，请验证');
+    expect(prompt).not.toContain('ou_hermes');
+    expect(prompt).not.toContain('ou_bot');
+    expect(prompt).not.toContain('ou_human');
+    expect(prompt).not.toContain('HermesBot');
+    expect(prompt).not.toContain('<bridge_context>');
   });
 
-  it('marks a human sender via raw sender_type', async () => {
+  it('does not expose human sender metadata to the agent', async () => {
     const h = await createHarness();
     await startTestBridge(h);
 
@@ -126,13 +122,13 @@ describe('sender identity in bridge_context', () => {
     );
     await waitFor(() => h.agent.runOptions.length === 1);
 
-    const context = readSection(h.agent.runOptions[0]?.prompt ?? '', 'bridge_context') as {
-      senderType?: string;
-    };
-    expect(context.senderType).toBe('user');
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('帮我看个问题');
+    expect(prompt).not.toContain('senderType');
+    expect(prompt).not.toContain('<bridge_context>');
   });
 
-  it('omits senderType when the raw event is unavailable', async () => {
+  it('keeps ordinary message content when raw sender metadata is unavailable', async () => {
     const h = await createHarness();
     await startTestBridge(h);
 
@@ -144,12 +140,9 @@ describe('sender identity in bridge_context', () => {
     );
     await waitFor(() => h.agent.runOptions.length === 1);
 
-    const context = readSection(h.agent.runOptions[0]?.prompt ?? '', 'bridge_context') as Record<
-      string,
-      unknown
-    >;
-    expect(context).not.toHaveProperty('senderType');
-    expect(context.botOpenId).toBe('ou_bot');
+    const prompt = h.agent.runOptions[0]?.prompt ?? '';
+    expect(prompt).toContain('在吗');
+    expect(prompt).not.toContain('ou_bot');
   });
 
   it('turns a mention-only message into an explicit wake-up ping', async () => {
@@ -172,7 +165,7 @@ describe('sender identity in bridge_context', () => {
     expect(userInput.text).toContain('没有正文');
   });
 
-  it('annotates each message with its sender when a batch merges multiple senders', async () => {
+  it('merges multiple messages without sender annotations', async () => {
     const h = await createHarness();
     await startTestBridge(h);
 
@@ -199,10 +192,10 @@ describe('sender identity in bridge_context', () => {
     const userInput = readSection(h.agent.runOptions[0]?.prompt ?? '', 'user_input') as {
       text: string;
     };
-    expect(userInput.text).toContain('[张三 (user)]:');
-    expect(userInput.text).toContain('[HermesBot (bot)]:');
     expect(userInput.text).toContain('这个报错怎么回事');
     expect(userInput.text).toContain('我刚发布了 v1.2.3');
+    expect(userInput.text).not.toContain('张三');
+    expect(userInput.text).not.toContain('HermesBot');
   });
 
   it('keeps single-message batches free of sender annotations', async () => {

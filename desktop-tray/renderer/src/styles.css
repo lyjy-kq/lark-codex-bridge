@@ -1,0 +1,399 @@
+/**
+ * 托盘日志查看器样式。
+ *
+ * 功能：以深色中性色为主，使用紧凑网格和轻量控件呈现日志，
+ * 保持窗口简洁、克制、适合日常观察。
+ */
+
+:root {
+  color-scheme: dark;
+  --bg: #0b0f14;
+  --panel: #10161d;
+  --panel-raised: #141c24;
+  --border: #22303b;
+  --border-strong: #2d3d4a;
+  --text: #e6edf3;
+  --muted: #8b98a5;
+  --accent: #35c2a1;
+  --accent-strong: #4adbb7;
+  --warn: #d99a3d;
+  --error: #ef6a6a;
+  --system: #aab6c2;
+  --info: #6ab0f3;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family:
+    "PingFang SC",
+    "Microsoft YaHei",
+    "Segoe UI",
+    system-ui,
+    sans-serif;
+  font-size: 13px;
+  user-select: none;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button {
+  border: 0;
+}
+
+.app-shell {
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.titlebar {
+  display: flex;
+  height: 46px;
+  flex: 0 0 46px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  -webkit-app-region: drag;
+}
+
+.titlebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.titlebar-spacer {
+  flex: 1;
+}
+
+.titlebar-version {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.titlebar-button {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.titlebar-button:hover {
+  background: var(--panel-raised);
+  color: var(--text);
+}
+
+.toolbar {
+  display: flex;
+  min-height: 58px;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.toolbar-actions,
+.filter-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbar-button,
+.autoscroll-button,
+.level-tab {
+  display: inline-flex;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-raised);
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.toolbar-button {
+  padding: 0 10px;
+}
+
+.toolbar-button:hover:not(:disabled),
+.autoscroll-button:hover,
+.level-tab:hover {
+  border-color: var(--border-strong);
+  background: #19222b;
+}
+
+.toolbar-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.toolbar-button.primary {
+  border-color: rgba(53, 194, 161, 0.45);
+  background: rgba(53, 194, 161, 0.12);
+  color: var(--accent-strong);
+}
+
+.toolbar-button.danger {
+  border-color: rgba(239, 106, 106, 0.4);
+  background: rgba(239, 106, 106, 0.1);
+  color: var(--error);
+}
+
+.search-box {
+  display: flex;
+  width: 180px;
+  height: 32px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.search-box:focus-within {
+  border-color: rgba(53, 194, 161, 0.5);
+}
+
+.search-box input {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+}
+
+.search-box input::placeholder {
+  color: var(--muted);
+}
+
+.level-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.level-tab {
+  min-width: 40px;
+  padding: 0 8px;
+  color: var(--muted);
+}
+
+.level-tab.active {
+  border-color: rgba(53, 194, 161, 0.45);
+  background: rgba(53, 194, 161, 0.12);
+  color: var(--accent-strong);
+}
+
+.autoscroll-button {
+  padding: 0 9px;
+  color: var(--muted);
+}
+
+.autoscroll-button.active {
+  color: var(--accent-strong);
+}
+
+.log-list {
+  flex: 1;
+  overflow: auto;
+  background: var(--bg);
+  user-select: text;
+}
+
+.log-row {
+  display: grid;
+  min-height: 32px;
+  grid-template-columns: 92px 56px minmax(130px, 220px) 1fr;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  border-bottom: 1px solid rgba(34, 48, 59, 0.55);
+  color: var(--text);
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.log-row:hover {
+  background: rgba(20, 28, 36, 0.72);
+}
+
+.log-time {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.log-level {
+  display: inline-flex;
+  width: fit-content;
+  min-width: 44px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  padding: 0 6px;
+  background: var(--panel-raised);
+  color: var(--system);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.log-level.info {
+  color: var(--info);
+}
+
+.log-level.warn {
+  color: var(--warn);
+}
+
+.log-level.error {
+  color: var(--error);
+}
+
+.log-row.error .log-message {
+  color: var(--error);
+}
+
+.log-row.warn .log-message {
+  color: var(--warn);
+}
+
+.log-event {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log-message {
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log-empty {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  align-content: center;
+  gap: 10px;
+  color: var(--muted);
+}
+
+.log-empty-mark {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--accent);
+}
+
+.log-empty p {
+  margin: 0;
+}
+
+.statusbar {
+  display: flex;
+  min-height: 34px;
+  flex: 0 0 34px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.status-dot.online {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(53, 194, 161, 0.14);
+}
+
+.status-dot.offline {
+  background: var(--error);
+}
+
+.statusbar-separator {
+  opacity: 0.5;
+}
+
+.statusbar-muted {
+  white-space: nowrap;
+}
+
+.statusbar-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background: var(--border-strong);
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #40525f;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}

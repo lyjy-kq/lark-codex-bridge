@@ -7,7 +7,7 @@ export interface BuildCodexArgsInput {
   images?: readonly string[];
   ignoreUserConfig?: boolean;
   ignoreRules?: boolean;
-  /** Forwarded to `codex exec --model`. Omitted uses the Codex default. */
+  /** 旧 exec 适配器的模型参数；Codex app-server 运行路径不再使用本构造器。 */
   model?: string;
 }
 

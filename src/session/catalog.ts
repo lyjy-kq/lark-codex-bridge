@@ -1,3 +1,10 @@
+/**
+ * 本文件负责持久化不同聊天 scope 的 Claude session 与 Codex thread。
+ *
+ * 目录键同时绑定聊天、代理、工作目录和策略指纹，避免恢复错误的上下文；
+ * Codex thread 还可以保存可空的模型和推理强度覆盖值，用于区分“未设置覆盖”和“明确恢复默认”。
+ */
+
 import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -16,18 +23,36 @@ export interface SessionCatalogIdentity {
 }
 
 export interface SessionCatalogEntry extends SessionCatalogIdentity {
+  /** 目录项的稳定键。 */
   key: string;
+  /** 目录项当前是否可恢复。 */
   status: SessionCatalogStatus;
+  /** 最近一次目录项变更时间。 */
   updatedAt: number;
+  /** Claude 原生 session ID。 */
   sessionId?: string;
+  /** Codex 原生 thread ID。 */
   threadId?: string;
+  /** Codex thread 的模型覆盖；null 表示明确使用 Codex 默认模型。 */
+  threadModel?: string | null;
+  /** Codex thread 的推理强度覆盖；null 表示明确使用当前模型默认强度。 */
+  threadReasoningEffort?: string | null;
+  /** 最近一次运行摘要。 */
   lastSummary?: string;
 }
 
 export interface UpsertSessionCatalogInput extends SessionCatalogIdentity {
+  /** 可选的目录更新时间。 */
   now?: number;
+  /** Claude session ID。 */
   sessionId?: string;
+  /** Codex thread ID。 */
   threadId?: string;
+  /** Codex thread 模型覆盖；传 null 清除覆盖。 */
+  threadModel?: string | null;
+  /** Codex thread 推理强度覆盖；传 null 清除覆盖。 */
+  threadReasoningEffort?: string | null;
+  /** 最近一次运行摘要。 */
   lastSummary?: string;
 }
 
@@ -102,6 +127,33 @@ export class SessionCatalog {
   upsertActive(input: UpsertSessionCatalogInput): SessionCatalogEntry {
     assertAgentIdentity(input);
     const key = sessionCatalogKey(input);
+    const previous = this.data.get(key);
+    const sameAgentSession =
+      input.agentId === 'claude'
+        ? previous?.agentId === 'claude' && previous.sessionId === input.sessionId
+        : previous?.agentId === 'codex' && previous.threadId === input.threadId;
+    const sameCodexThread =
+      input.agentId === 'codex' && previous?.threadId === input.threadId;
+    const hasThreadModel = Object.prototype.hasOwnProperty.call(input, 'threadModel');
+    const hasThreadReasoningEffort = Object.prototype.hasOwnProperty.call(input, 'threadReasoningEffort');
+    const threadModel =
+      input.agentId === 'codex' &&
+      (hasThreadModel || sameCodexThread) &&
+      (hasThreadModel ? input.threadModel !== undefined : previous?.threadModel !== undefined)
+        ? hasThreadModel
+          ? input.threadModel
+          : previous?.threadModel
+        : undefined;
+    const threadReasoningEffort =
+      input.agentId === 'codex' &&
+      (hasThreadReasoningEffort || sameCodexThread) &&
+      (hasThreadReasoningEffort
+        ? input.threadReasoningEffort !== undefined
+        : previous?.threadReasoningEffort !== undefined)
+        ? hasThreadReasoningEffort
+          ? input.threadReasoningEffort
+          : previous?.threadReasoningEffort
+        : undefined;
     const entry: SessionCatalogEntry = {
       key,
       scopeId: input.scopeId,
@@ -112,19 +164,85 @@ export class SessionCatalog {
       updatedAt: input.now ?? Date.now(),
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       ...(input.threadId ? { threadId: input.threadId } : {}),
-      ...(input.lastSummary ? { lastSummary: input.lastSummary } : {}),
+      ...(threadModel !== undefined ? { threadModel } : {}),
+      ...(threadReasoningEffort !== undefined ? { threadReasoningEffort } : {}),
+      ...(input.lastSummary
+        ? { lastSummary: input.lastSummary }
+        : sameAgentSession && previous?.lastSummary
+          ? { lastSummary: previous.lastSummary }
+          : {}),
     };
     this.data.set(key, entry);
     this.schedulePersist();
     return { ...entry };
   }
 
+  /**
+   * 更新当前 Codex thread 的模型覆盖并持久化。
+   *
+   * `null` 表示用户显式选择默认模型；未找到 active thread 时返回 false，
+   * 避免命令层误把一个不存在的 thread 当成已保存。
+   */
+  setThreadModel(input: SessionCatalogIdentity, threadModel: string | null): boolean {
+    if (input.agentId !== 'codex') return false;
+    const key = sessionCatalogKey(input);
+    const entry = this.data.get(key);
+    if (!entry || entry.status !== 'active' || entry.agentId !== 'codex') return false;
+    this.data.set(key, {
+      ...entry,
+      threadModel,
+      updatedAt: Date.now(),
+    });
+    this.schedulePersist();
+    return true;
+  }
+
+  /** 更新当前 Codex thread 的推理强度覆盖并持久化。 */
+  setThreadReasoningEffort(
+    input: SessionCatalogIdentity,
+    threadReasoningEffort: string | null,
+  ): boolean {
+    if (input.agentId !== 'codex') return false;
+    const key = sessionCatalogKey(input);
+    const entry = this.data.get(key);
+    if (!entry || entry.status !== 'active' || entry.agentId !== 'codex') return false;
+    this.data.set(key, {
+      ...entry,
+      threadReasoningEffort,
+      updatedAt: Date.now(),
+    });
+    this.schedulePersist();
+    return true;
+  }
+
+  /**
+   * 记录当前活动会话最近一次运行结果，供异常恢复和重启诊断使用。
+   *
+   * 只更新身份完全匹配的 active 项，避免失败运行创建错误的可恢复会话。
+   */
+  setLastSummary(input: SessionCatalogIdentity, summary: string): boolean {
+    const key = sessionCatalogKey(input);
+    const entry = this.data.get(key);
+    if (!entry || entry.status !== 'active' || !matchesIdentity(entry, input)) return false;
+    const normalized = summary.trim().slice(0, 1_000);
+    this.data.set(key, {
+      ...entry,
+      ...(normalized ? { lastSummary: normalized } : {}),
+      updatedAt: Date.now(),
+    });
+    this.schedulePersist();
+    return true;
+  }
+
   archiveActive(input: ArchiveSessionCatalogInput): boolean {
     const key = sessionCatalogKey(input);
     const entry = this.data.get(key);
     if (!entry || entry.status !== 'active') return false;
-    this.data.set(key, {
+    const archivedKey = `${key}\x1earchived-${randomUUID()}`;
+    this.data.delete(key);
+    this.data.set(archivedKey, {
       ...entry,
+      key: archivedKey,
       status: 'archived',
       updatedAt: input.now ?? Date.now(),
     });
@@ -232,6 +350,12 @@ function normalizeEntry(input: unknown): SessionCatalogEntry | undefined {
     updatedAt: raw.updatedAt,
     ...(typeof raw.sessionId === 'string' ? { sessionId: raw.sessionId } : {}),
     ...(typeof raw.threadId === 'string' ? { threadId: raw.threadId } : {}),
+    ...(typeof raw.threadModel === 'string' || raw.threadModel === null
+      ? { threadModel: raw.threadModel }
+      : {}),
+    ...(typeof raw.threadReasoningEffort === 'string' || raw.threadReasoningEffort === null
+      ? { threadReasoningEffort: raw.threadReasoningEffort }
+      : {}),
     ...(typeof raw.lastSummary === 'string' ? { lastSummary: raw.lastSummary } : {}),
   };
 }

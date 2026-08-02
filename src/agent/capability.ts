@@ -46,7 +46,7 @@ export function codexCapability(profile: Pick<ProfileConfig, 'permissions'>): Ag
     sessionKind: 'codex-thread',
     promptInjection: 'stdin-prefix',
     systemPrompt: BRIDGE_SYSTEM_PROMPT,
-    supportsNativeHistory: false,
+    supportsNativeHistory: true,
     callback: {
       marker: '__bridge_cb',
       legacyMarkers: [],

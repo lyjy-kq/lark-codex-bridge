@@ -62,6 +62,11 @@ describe('profile-aware account and config commands', () => {
       message_reply: 'text',
       show_tool_calls: 'hide',
       max_concurrent_runs: '7',
+      max_pending_messages: '25',
+      max_message_chars: '30000',
+      max_prompt_chars: '120000',
+      max_output_chars: '250000',
+      output_throttle_ms: '350',
       run_idle_timeout_minutes: '15',
       require_mention_in_group: 'no',
       lark_cli_identity: 'user-default',
@@ -78,6 +83,11 @@ describe('profile-aware account and config commands', () => {
       messageReplyMigrated: true,
       showToolCalls: false,
       maxConcurrentRuns: 7,
+      maxPendingMessages: 25,
+      maxMessageChars: 30000,
+      maxPromptChars: 120000,
+      maxOutputChars: 250000,
+      outputThrottleMs: 350,
       runIdleTimeoutMinutes: 15,
     });
     expect(root.profiles.claude?.access.requireMentionInGroup).toBe(false);

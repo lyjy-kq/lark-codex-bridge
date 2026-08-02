@@ -427,6 +427,126 @@ describe('markdown stream startup failures', () => {
     expect(finalJson).not.toContain('progress update');
     expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_card_final' });
   });
+
+  it('limits the final text payload in text mode', async () => {
+    const maxOutputChars = 1_024;
+    const h = await createHarness({
+      messageReply: 'text',
+      maxOutputChars,
+      events: [
+        { type: 'final_text', content: 'T'.repeat(8_000) },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_budget_text', 'run'));
+    await waitFor(() => h.channel.sent.length === 1);
+
+    const content = h.channel.sent[0]?.content as { markdown?: unknown } | undefined;
+    expect(content?.markdown).toBeTypeOf('string');
+    expect(String(content?.markdown)).toHaveLength(maxOutputChars);
+  });
+
+  it('limits both progress and final text in markdown mode', async () => {
+    const maxOutputChars = 1_024;
+    const progress: string[] = [];
+    const h = await createHarness({
+      messageReply: 'markdown',
+      maxOutputChars,
+      events: [
+        { type: 'text', delta: 'P'.repeat(8_000) },
+        { type: 'final_text', content: 'M'.repeat(8_000) },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      stream: async (_chatId, input) => {
+        const producer = (input as {
+          markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
+        }).markdown;
+        await producer?.({
+          setContent: vi.fn(async (markdown: string) => {
+            progress.push(markdown);
+          }),
+        });
+      },
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_budget_markdown', 'run'));
+    await waitFor(() => h.channel.sent.length === 1);
+
+    expect(progress.length).toBeGreaterThan(0);
+    expect(progress.some((content) => content.includes('P'.repeat(32)))).toBe(true);
+    expect(
+      progress.every((content) => content.length <= maxOutputChars),
+      `progress lengths: ${progress.map((content) => content.length).join(',')}`,
+    ).toBe(true);
+    expect(lastMarkdown(h.channel)).toHaveLength(maxOutputChars);
+  });
+
+  it('limits visible text fields in the final card payload', async () => {
+    const maxOutputChars = 1_024;
+    const h = await createHarness({
+      messageReply: 'card',
+      maxOutputChars,
+      events: [
+        { type: 'final_text', content: 'C'.repeat(8_000) },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_budget_card', 'run'));
+    await waitFor(() => h.channel.sent.length === 1);
+
+    const card = (h.channel.sent[0]?.content as { card?: unknown } | undefined)?.card;
+    expect(card).toBeDefined();
+    expect(cardTextFields(card).some((content) => content.includes('C'.repeat(32)))).toBe(true);
+    expect(cardTextFields(card).every((content) => content.length <= maxOutputChars)).toBe(true);
+  });
+
+  it('limits long tool output after card markdown formatting', async () => {
+    const maxOutputChars = 1_024;
+    const progressCards: unknown[] = [];
+    const h = await createHarness({
+      messageReply: 'card',
+      maxOutputChars,
+      events: [
+        {
+          type: 'tool_use',
+          id: 'tool-budget',
+          name: 'Bash',
+          input: { command: 'echo tool-budget' },
+        },
+        {
+          type: 'tool_result',
+          id: 'tool-budget',
+          output: 'O'.repeat(8_000),
+          isError: false,
+        },
+        { type: 'final_text', content: 'ok' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      stream: async (_chatId, input) => {
+        const producer = (input as {
+          card?: { producer?: (ctrl: { update(next: unknown): Promise<void> }) => Promise<void> };
+        }).card?.producer;
+        await producer?.({
+          update: vi.fn(async (card: unknown) => {
+            progressCards.push(card);
+          }),
+        });
+      },
+    });
+    await startTestBridge(h);
+
+    await h.channel.handlers.message?.(message('om_budget_tool', 'run'));
+    await waitFor(() => h.channel.sent.length === 1);
+
+    const toolText = cardTextFields(progressCards).filter((content) => content.includes('O'));
+    expect(toolText.length).toBeGreaterThan(0);
+    expect(toolText.every((content) => content.length <= maxOutputChars)).toBe(true);
+  });
 });
 
 async function createHarness(options: {
@@ -436,6 +556,8 @@ async function createHarness(options: {
   /** One run's events, or one array per run. */
   events?: FakeAgentEvents;
   messageReply?: 'card' | 'markdown' | 'text';
+  /** 单次运行输出字符预算。 */
+  maxOutputChars?: number;
   /** Codex holds its answer back for a dedicated final reply; Claude streams it. */
   agentKind?: 'claude' | 'codex';
 } = {}): Promise<{
@@ -464,7 +586,13 @@ async function createHarness(options: {
     codex: {
       binaryPath: '/usr/local/bin/codex',
     },
-    ...(options.messageReply ? { preferences: { messageReply: options.messageReply } } : {}),
+    preferences: {
+      ...(options.messageReply ? { messageReply: options.messageReply } : {}),
+      ...(options.messageReply === 'text' ? { messageReplyMigrated: true } : {}),
+      ...(options.maxOutputChars !== undefined
+        ? { maxOutputChars: options.maxOutputChars }
+        : {}),
+    },
   });
   const profileConfig = {
     ...baseProfileConfig,
@@ -640,6 +768,14 @@ function lastMarkdown(channel: FakeLarkChannel): string {
   const content = channel.sent.at(-1)?.content as { markdown?: string } | undefined;
   expect(content?.markdown).toBeTypeOf('string');
   return content?.markdown ?? '';
+}
+
+/** 递归提取卡片中所有面向用户的字符串字段，便于检查输出预算。 */
+function cardTextFields(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap((item) => cardTextFields(item));
+  if (!value || typeof value !== 'object') return [];
+  return Object.values(value as Record<string, unknown>).flatMap((item) => cardTextFields(item));
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {

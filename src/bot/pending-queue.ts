@@ -8,6 +8,20 @@ interface PendingEntry {
 
 export type FlushHandler = (scope: string, batch: NormalizedMessage[]) => void;
 
+/** 描述一次入队操作的结果，便于向用户反馈队列已满。 */
+export interface PendingPushResult {
+  /** 是否成功加入队列。 */
+  accepted: boolean;
+  /** 入队后当前 scope 的消息数量。 */
+  size: number;
+}
+
+/** 描述待处理队列的运行边界。 */
+export interface PendingQueueOptions {
+  /** 每个 scope 的最大积压消息数；可以动态读取配置。 */
+  maxMessages?: number | (() => number);
+}
+
 /**
  * Per-scope debounce queue. `scope` is the session scope string (typically
  * `chatId` for p2p / regular group, `chatId:threadId` for topic groups).
@@ -25,25 +39,37 @@ export class PendingQueue {
   private readonly blocked = new Set<string>();
   private readonly delayMs: number;
   private readonly onFlush: FlushHandler;
+  private readonly maxMessages: number | (() => number);
 
-  constructor(delayMs: number, onFlush: FlushHandler) {
+  constructor(delayMs: number, onFlush: FlushHandler, options: PendingQueueOptions = {}) {
     this.delayMs = delayMs;
     this.onFlush = onFlush;
+    this.maxMessages = options.maxMessages ?? 50;
   }
 
   push(scope: string, msg: NormalizedMessage): number {
+    return this.tryPush(scope, msg).size;
+  }
+
+  /** 尝试入队并在达到 scope 上限时拒绝新消息。 */
+  tryPush(scope: string, msg: NormalizedMessage): PendingPushResult {
+    const maxMessages = this.resolveMaxMessages();
     const existing = this.map.get(scope);
     if (existing) {
+      if (existing.messages.length >= maxMessages) {
+        log.warn('queue', 'overflow', { scope, queued: existing.messages.length, maxMessages });
+        return { accepted: false, size: existing.messages.length };
+      }
       if (existing.timer) clearTimeout(existing.timer);
       existing.messages.push(msg);
       existing.timer = this.blocked.has(scope) ? undefined : this.armTimer(scope);
-      return existing.messages.length;
+      return { accepted: true, size: existing.messages.length };
     }
     this.map.set(scope, {
       messages: [msg],
       timer: this.blocked.has(scope) ? undefined : this.armTimer(scope),
     });
-    return 1;
+    return { accepted: true, size: 1 };
   }
 
   cancel(scope: string): NormalizedMessage[] {
@@ -87,6 +113,13 @@ export class PendingQueue {
 
   private armTimer(scope: string): NodeJS.Timeout {
     return setTimeout(() => this.flush(scope), this.delayMs);
+  }
+
+  /** 解析并限制队列上限，防止动态配置写入非法值。 */
+  private resolveMaxMessages(): number {
+    const raw = typeof this.maxMessages === 'function' ? this.maxMessages() : this.maxMessages;
+    if (!Number.isFinite(raw) || raw < 1) return 1;
+    return Math.min(Math.floor(raw), 500);
   }
 
   private flush(scope: string): void {

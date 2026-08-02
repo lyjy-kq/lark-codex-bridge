@@ -137,6 +137,59 @@ describe('agent-aware session catalog', () => {
     await catalog.flush();
   });
 
+  it('keeps archived history when a fresh entry later reuses the same identity key', async () => {
+    const catalog = new SessionCatalog(await path());
+    const identity = {
+      scopeId: 'chat-1',
+      agentId: 'codex' as const,
+      cwdRealpath: '/repo',
+      policyFingerprint: 'fp-1',
+    };
+
+    catalog.upsertActive({ ...identity, threadId: 'thread-old', now: 1000 });
+    expect(catalog.archiveActive({ ...identity, now: 2000 })).toBe(true);
+    catalog.upsertActive({ ...identity, threadId: 'thread-new', now: 3000 });
+
+    expect(catalog.activeFor(identity)).toMatchObject({
+      threadId: 'thread-new',
+      status: 'active',
+    });
+    expect(catalog.entries()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          threadId: 'thread-old',
+          status: 'archived',
+          key: expect.stringContaining('archived-'),
+        }),
+        expect.objectContaining({ threadId: 'thread-new', status: 'active' }),
+      ]),
+    );
+    await catalog.flush();
+  });
+
+  it('preserves a summary for the same thread and clears it for a new thread', async () => {
+    const catalog = new SessionCatalog(await path());
+    const identity = {
+      scopeId: 'chat-summary',
+      agentId: 'codex' as const,
+      cwdRealpath: '/repo',
+      policyFingerprint: 'fp-summary',
+    };
+
+    catalog.upsertActive({ ...identity, threadId: 'thread-old', now: 1_000 });
+    expect(catalog.setLastSummary(identity, '旧线程最后一次运行失败')).toBe(true);
+    catalog.upsertActive({ ...identity, threadId: 'thread-old', now: 2_000 });
+    expect(catalog.activeFor(identity)).toMatchObject({
+      threadId: 'thread-old',
+      lastSummary: '旧线程最后一次运行失败',
+    });
+
+    catalog.upsertActive({ ...identity, threadId: 'thread-new', now: 3_000 });
+    expect(catalog.activeFor(identity)).toMatchObject({ threadId: 'thread-new' });
+    expect(catalog.activeFor(identity)?.lastSummary).toBeUndefined();
+    await catalog.flush();
+  });
+
   it('garbage-collects old archived entries, per-scope overflow, and profile overflow', async () => {
     const catalog = new SessionCatalog(await path());
     await catalog.replaceForTest([

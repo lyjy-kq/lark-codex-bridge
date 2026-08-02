@@ -1,5 +1,6 @@
 import type { AgentAvailability } from './preflight';
 import type { ClaudePermissionMode, CodexSandboxMode } from '../config/permissions';
+import type { NativeCommandClient, NativeCommandClientOptions } from './native-commands';
 
 export type { ClaudePermissionMode } from '../config/permissions';
 
@@ -35,9 +36,13 @@ export interface AgentRunOptions {
   sessionId?: string;
   threadId?: string;
   model?: string;
+  /** Codex 当前回合及后续回合使用的推理强度覆盖。 */
+  reasoningEffort?: string;
   images?: readonly string[];
   sandbox?: CodexSandboxMode;
   permissionMode?: ClaudePermissionMode;
+  /** 新建 Codex thread 时使用的原生会话来源。 */
+  threadStartSource?: 'startup' | 'clear';
   /**
    * Grace period (ms) between SIGTERM and SIGKILL when stop() is called on
    * the returned run. Lets the agent (and any subprocess it spawned, e.g.
@@ -82,6 +87,10 @@ export interface AgentAdapter {
   isAvailable(): Promise<boolean>;
   checkAvailability?(): Promise<AgentAvailability>;
   prepareRun?(opts: AgentRunOptions): Promise<void>;
+  /** 创建代理支持的原生命令客户端；不支持时返回 undefined。 */
+  createNativeCommandClient?(
+    options: NativeCommandClientOptions,
+  ): NativeCommandClient | undefined | Promise<NativeCommandClient | undefined>;
   run(opts: AgentRunOptions): AgentRun;
   /**
    * Late-bound identity injection: the adapter is constructed before the

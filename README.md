@@ -159,7 +159,7 @@ If a profile was created with the wrong agent kind, stop or unregister any match
 | `/doctor [description]` | Run low-sensitive diagnostics |
 | `/help` | Help card |
 
-DMs do not require an @ mention. Groups and topic groups require `@bot` by default; `@all` is ignored. Cloud-doc comments in supported document types run when the bot is mentioned.
+DMs and groups do not require an @ mention by default. Ordinary messages in groups and topic groups trigger replies; `@all` is ignored. Cloud-doc comments in supported document types run when the bot is mentioned.
 
 ## Reply Display and COT
 
@@ -238,7 +238,7 @@ Set `LARK_CHANNEL_HOME=/path/to/state` to move all local bridge state. `LARK_CHA
 
 ## Access control
 
-**Chat access is private by default: out of the box, only *you* can use the bot in DMs and groups.** "You" = whoever created / owns the Feishu app (the person who scanned the QR to set it up). The bot figures out who the app owner is automatically from Feishu, so **solo chat use needs zero configuration** — you can DM it and `@`-mention it in any group, and everyone else's chat messages are silently ignored (no "permission denied" reply, which would only confirm the bot exists). Cloud-doc comments are document-scoped; see below.
+**Ordinary group messages are open by default for this personal bridge.** Only the app creator or admins can run management commands; group messages do not need an `@` mention. Cloud-doc comments are document-scoped; see below.
 
 To let other people or groups in, add them to one of three lists:
 
@@ -266,7 +266,7 @@ To let other people or groups in, add them to one of three lists:
 ### Worth knowing
 
 - Changes take effect on the **next message** — no restart needed.
-- **In groups you must `@` the bot first** (DMs don't need it). That's a separate toggle (`/config` → "require @ in groups"), independent of the lists above.
+- **Groups do not require `@` by default** (the setting remains available under `/config` for quiet mode).
 - Strangers get pure silence — no reply at all. The one exception: if someone `@`-mentions the bot in a group that hasn't been opened up, the bot posts a friendly one-liner telling them an admin can run `/invite group` to enable it.
 - Cloud-doc comments are document-scoped: anyone who can comment in a supported document and mention the bot can trigger a reply.
 
@@ -321,7 +321,9 @@ pnpm typecheck
 pnpm build
 ```
 
-`pnpm test` includes unit, integration, and process-level adapter tests. CI runs on macOS, Ubuntu, and Windows with `pnpm install --frozen-lockfile`, `pnpm test`, `pnpm typecheck`, and `pnpm build`.
+`pnpm test` includes unit, integration, and process-level adapter tests. Cross-platform CI runs on macOS, Ubuntu, and Windows with `pnpm install --frozen-lockfile`, `pnpm test`, `pnpm typecheck`, and `pnpm build:core`.
+
+`pnpm build` now refreshes the Web bundle, Node bridge, tray renderer, and Windows portable exe under `release/exe`. Use `pnpm build:core` when only the cross-platform core artifacts are needed.
 
 ## Optional telemetry
 

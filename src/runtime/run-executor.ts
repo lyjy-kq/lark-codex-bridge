@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentAdapter, AgentEvent, AgentRun } from '../agent/types';
 import { ActiveRuns, type RunHandle } from '../bot/active-runs';
-import { ProcessPool } from '../bot/process-pool';
+import { ProcessPool, ProcessPoolQueueFullError } from '../bot/process-pool';
 import type { RunPolicyAllow } from '../policy/run-policy';
 import { log } from '../core/logger';
+import { ProjectMutex } from '../project/mutex';
 import { RunRejected, SpawnFailed } from './errors';
 
 export interface RunExecutorDeps {
@@ -17,10 +18,16 @@ export interface RunExecutorDeps {
 
 export interface SubmitRunInput {
   scopeId: string;
+  /** 可选项目 ID；提供后同一项目的运行会按 FIFO 串行化。 */
+  projectId?: string;
   policy: RunPolicyAllow;
   sessionId?: string;
   threadId?: string;
   model?: string;
+  /** Codex 当前回合及后续回合使用的推理强度覆盖。 */
+  reasoningEffort?: string;
+  /** 新建 Codex thread 时使用的原生会话来源。 */
+  threadStartSource?: 'startup' | 'clear';
   images?: readonly string[];
   stopGraceMs?: number;
   nowait?: boolean;
@@ -50,6 +57,8 @@ export class RunExecutor {
   private readonly createRunId: () => string;
   private readonly now: () => number;
   private readonly postDoneExitGraceMs: number;
+  /** 保护同一项目目录的跨聊天并发写入。 */
+  private readonly projectMutex: ProjectMutex;
 
   constructor(deps: RunExecutorDeps) {
     this.agent = deps.agent;
@@ -58,6 +67,7 @@ export class RunExecutor {
     this.createRunId = deps.createRunId ?? randomUUID;
     this.now = deps.now ?? Date.now;
     this.postDoneExitGraceMs = deps.postDoneExitGraceMs ?? DEFAULT_POST_DONE_EXIT_GRACE_MS;
+    this.projectMutex = new ProjectMutex();
   }
 
   async submit(input: SubmitRunInput): Promise<RunExecution> {
@@ -76,18 +86,39 @@ export class RunExecutor {
       throw new RunRejected('run-already-active', 'another run is already active for this scope');
     }
 
-    const release = input.nowait ? this.pool.tryAcquire() : await this.pool.acquire();
-    if (!release) {
+    let releaseProject: (() => void) | undefined;
+    let releaseProcess: (() => void) | undefined;
+    const releaseBeforeSpawn = (): void => {
+      releaseProcess?.();
+      releaseProcess = undefined;
+      releaseProject?.();
+      releaseProject = undefined;
       releaseScope();
-      throw new RunRejected('pool-full', 'process pool is full');
-    }
-    if (this.activeRuns.newRunsPaused()) {
-      release();
-      releaseScope();
-      throw new RunRejected(
-        'reconnect-in-progress',
-        this.activeRuns.newRunsPauseReason() ?? 'new runs are temporarily paused',
-      );
+    };
+    try {
+      if (input.projectId) {
+        releaseProject = await this.projectMutex.acquire(input.projectId);
+      }
+      if (this.activeRuns.newRunsPaused()) {
+        throw new RunRejected(
+          'reconnect-in-progress',
+          this.activeRuns.newRunsPauseReason() ?? 'new runs are temporarily paused',
+        );
+      }
+      releaseProcess = input.nowait ? this.pool.tryAcquire() : await this.pool.acquire();
+      if (!releaseProcess) throw new RunRejected('pool-full', 'process pool is full');
+      if (this.activeRuns.newRunsPaused()) {
+        throw new RunRejected(
+          'reconnect-in-progress',
+          this.activeRuns.newRunsPauseReason() ?? 'new runs are temporarily paused',
+        );
+      }
+    } catch (err) {
+      releaseBeforeSpawn();
+      if (err instanceof ProcessPoolQueueFullError) {
+        throw new RunRejected('pool-full', err.message);
+      }
+      throw err;
     }
 
     const runId = this.createRunId();
@@ -100,6 +131,8 @@ export class RunExecutor {
       sessionId: input.sessionId,
       threadId: input.threadId,
       model: input.model,
+      reasoningEffort: input.reasoningEffort,
+      threadStartSource: input.threadStartSource,
       images: input.images,
       sandbox: input.policy.sandbox,
       permissionMode: input.policy.permissionMode,
@@ -109,14 +142,12 @@ export class RunExecutor {
     try {
       await this.agent.prepareRun?.(runOptions);
     } catch (err) {
-      release();
-      releaseScope();
+      releaseBeforeSpawn();
       if (err instanceof SpawnFailed) throw err;
       throw new SpawnFailed('agent prepare failed', err, 'agent-prepare-failed');
     }
     if (this.activeRuns.newRunsPaused()) {
-      release();
-      releaseScope();
+      releaseBeforeSpawn();
       throw new RunRejected(
         'reconnect-in-progress',
         this.activeRuns.newRunsPauseReason() ?? 'new runs are temporarily paused',
@@ -125,8 +156,7 @@ export class RunExecutor {
     try {
       run = this.agent.run(runOptions);
     } catch (err) {
-      release();
-      releaseScope();
+      releaseBeforeSpawn();
       throw new SpawnFailed('agent spawn failed', err);
     }
     const dimensions = {
@@ -150,7 +180,10 @@ export class RunExecutor {
       handle = this.activeRuns.register(input.scopeId, run);
     } catch (err) {
       releaseScope();
-      release();
+      releaseProcess?.();
+      releaseProcess = undefined;
+      releaseProject?.();
+      releaseProject = undefined;
       await run.stop().catch(() => {});
       throw new RunRejected(
         'run-already-active',
@@ -162,7 +195,8 @@ export class RunExecutor {
       if (cleaned) return;
       cleaned = true;
       this.activeRuns.unregister(input.scopeId, run);
-      release();
+      releaseProcess?.();
+      releaseProcess = undefined;
       if (waitForExit) {
         const exited = await run.waitForExit(this.postDoneExitGraceMs);
         if (!exited) {
@@ -178,6 +212,8 @@ export class RunExecutor {
           });
         }
       }
+      releaseProject?.();
+      releaseProject = undefined;
     };
     const fanout = new EventFanout(observeRunEvents(run.events, {
       dimensions,

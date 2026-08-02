@@ -1,3 +1,10 @@
+/**
+ * 本文件定义桥接器运行配置、默认值解析器和敏感凭据相关类型。
+ *
+ * 配置解析器对来自旧版本或手工编辑的值执行安全收敛，避免队列、输入
+ * 或输出边界因为异常配置而失去保护。
+ */
+
 export type TenantBrand = 'feishu' | 'lark';
 
 /**
@@ -127,6 +134,16 @@ export interface AppPreferences {
    * topic can spawn its own run; capping protects RAM / token spend.
    */
   maxConcurrentRuns?: number;
+  /** 单个聊天 scope 在运行期间允许积压的消息数；默认 50。 */
+  maxPendingMessages?: number;
+  /** 单条飞书消息允许进入桥接器的最大字符数；默认 20000。 */
+  maxMessageChars?: number;
+  /** 单次 Codex/Claude prompt 允许使用的最大字符数；默认 100000。 */
+  maxPromptChars?: number;
+  /** 单次运行允许交给用户输出的最大字符数；默认 200000。 */
+  maxOutputChars?: number;
+  /** 进度消息最小刷新间隔；默认 200ms。 */
+  outputThrottleMs?: number;
   /**
    * Global default idle-timeout for claude runs, in minutes. When set,
    * if claude emits no stream event for this long the bridge kills the
@@ -136,9 +153,9 @@ export interface AppPreferences {
   runIdleTimeoutMinutes?: number;
   /**
    * Whether the bot only responds to messages that @-mention it in groups
-   * (regular and topic groups). p2p is always unrestricted. Default true:
-   * groups are quiet unless the user @bot. Set false to let any group
-   * message reach Claude (the 0.1.21-and-earlier behavior).
+   * (regular and topic groups). p2p is always unrestricted. Default false:
+   * every group message reaches the agent unless a chat override enables
+   * mention-only behavior.
    *
    * @全员 is never responded to regardless (SDK `respondToMentionAll: false`).
    * Cloud-doc comments still require @-mention unconditionally.
@@ -235,10 +252,44 @@ export function getMaxConcurrentRuns(cfg: AppConfig): number {
   return Math.min(Math.floor(raw), 50);
 }
 
+/** 解析单个 scope 的待处理消息上限。 */
+export function getMaxPendingMessages(cfg: AppConfig): number {
+  const raw = cfg.preferences?.maxPendingMessages;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1) return 50;
+  return Math.min(Math.floor(raw), 500);
+}
+
+/** 解析单条输入消息的字符上限。 */
+export function getMaxMessageChars(cfg: AppConfig): number {
+  const raw = cfg.preferences?.maxMessageChars;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 256) return 20_000;
+  return Math.min(Math.floor(raw), 200_000);
+}
+
+/** 解析拼接后 prompt 的字符上限。 */
+export function getMaxPromptChars(cfg: AppConfig): number {
+  const raw = cfg.preferences?.maxPromptChars;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1_024) return 100_000;
+  return Math.min(Math.floor(raw), 1_000_000);
+}
+
+/** 解析单次运行的输出字符上限。 */
+export function getMaxOutputChars(cfg: AppConfig): number {
+  const raw = cfg.preferences?.maxOutputChars;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1_024) return 200_000;
+  return Math.min(Math.floor(raw), 2_000_000);
+}
+
+/** 解析进度输出刷新间隔，防止高频事件打满飞书接口。 */
+export function getOutputThrottleMs(cfg: AppConfig): number {
+  const raw = cfg.preferences?.outputThrottleMs;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 50) return 200;
+  return Math.min(Math.floor(raw), 5_000);
+}
+
 /**
- * Resolve the require-mention-in-group preference. Default `true` — the
- * `!== false` check makes "undefined" (older configs that don't have the
- * field) inherit the new safer default automatically.
+ * Resolve the require-mention-in-group preference. Default `false` so newly
+ * created group chats can talk to the bot without an @-mention.
  */
 export function getRequireMentionInGroup(cfg: AppConfig): boolean {
   if (cfg.preferences?.requireMentionInGroup !== undefined) {
@@ -250,7 +301,7 @@ export function getRequireMentionInGroup(cfg: AppConfig): boolean {
   if (profileAccess?.requireMentionInGroup !== undefined) {
     return profileAccess.requireMentionInGroup;
   }
-  return true;
+  return false;
 }
 
 /**

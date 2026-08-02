@@ -14,6 +14,8 @@ export interface SessionEntry {
    * scope, undefined = follow global default. Session resets preserve this
    * scope preference while removing the resumable session id/cwd. */
   idleTimeoutMinutes?: number;
+  /** 下一次新建 Codex thread 时使用 clear 来源。 */
+  nextThreadStartSource?: 'clear';
 }
 
 type SessionMap = Record<string, SessionEntry>;
@@ -43,13 +45,17 @@ export class SessionStore {
         const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
         const idleTimeoutMinutes =
           typeof entry.idleTimeoutMinutes === 'number' ? entry.idleTimeoutMinutes : undefined;
+        const nextThreadStartSource = entry.nextThreadStartSource === 'clear' ? 'clear' : undefined;
         const hasSession = sessionId !== undefined && cwd !== undefined;
-        if (!hasSession && idleTimeoutMinutes === undefined) continue;
+        if (!hasSession && idleTimeoutMinutes === undefined && nextThreadStartSource === undefined) {
+          continue;
+        }
         this.data[chatId] = {
           ...(sessionId !== undefined ? { sessionId } : {}),
           ...(cwd !== undefined ? { cwd } : {}),
           updatedAt: entry.updatedAt,
           ...(idleTimeoutMinutes !== undefined ? { idleTimeoutMinutes } : {}),
+          ...(nextThreadStartSource ? { nextThreadStartSource } : {}),
         };
       }
     } catch (err) {
@@ -101,6 +107,53 @@ export class SessionStore {
       delete this.data[chatId];
     }
     this.schedulePersist();
+  }
+
+  /** 标记当前 scope 的下一次 Codex thread 创建使用 clear 来源。 */
+  markThreadClear(chatId: string): void {
+    const previous = this.data[chatId];
+    this.data[chatId] = {
+      ...(previous?.idleTimeoutMinutes !== undefined
+        ? { idleTimeoutMinutes: previous.idleTimeoutMinutes }
+        : {}),
+      nextThreadStartSource: 'clear',
+      updatedAt: Date.now(),
+    };
+    this.schedulePersist();
+  }
+
+  /** 读取并消费下一次 Codex thread 的创建来源。 */
+  consumeThreadStartSource(chatId: string): 'clear' | undefined {
+    const previous = this.data[chatId];
+    if (previous?.nextThreadStartSource !== 'clear') return undefined;
+    const { nextThreadStartSource: _source, ...rest } = previous;
+    this.data[chatId] = rest;
+    this.schedulePersist();
+    return 'clear';
+  }
+
+  /** 读取下一次 Codex thread 的创建来源，但不改变持久化状态。 */
+  peekThreadStartSource(chatId: string): 'clear' | undefined {
+    return this.data[chatId]?.nextThreadStartSource;
+  }
+
+  /**
+   * 清除指定 scope 的待创建来源标记。
+   *
+   * `/clear` 立即创建新 thread 成功后调用此方法；如果创建失败则保留
+   * 原标记，让下一条普通消息仍然能够安全地创建全新 thread。
+   */
+  clearThreadStartSource(chatId: string, source: 'clear'): boolean {
+    const previous = this.data[chatId];
+    if (previous?.nextThreadStartSource !== source) return false;
+    const { nextThreadStartSource: _source, ...rest } = previous;
+    if (Object.keys(rest).length === 1 && rest.idleTimeoutMinutes === undefined) {
+      delete this.data[chatId];
+    } else {
+      this.data[chatId] = { ...rest, updatedAt: Date.now() };
+    }
+    this.schedulePersist();
+    return true;
   }
 
   /** Per-scope idle-timeout override. `undefined` means no override set. */

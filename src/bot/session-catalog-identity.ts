@@ -6,6 +6,7 @@ import { evaluateRunPolicy } from '../policy/run-policy';
 import { resolveWorkingDirectory } from '../policy/workspace';
 import type { SessionCatalogIdentity } from '../session/catalog';
 import type { WorkspaceStore } from '../workspace/store';
+import type { ProjectRoute } from '../project/types';
 import type { ChatMode } from './chat-mode-cache';
 
 export async function commandSessionCatalogIdentity(input: {
@@ -15,9 +16,13 @@ export async function commandSessionCatalogIdentity(input: {
   workspaces: WorkspaceStore;
   controls: Controls;
   access: AccessDecision;
+  /** 已解析的项目路由；存在时覆盖 profile 默认目录和角色权限。 */
+  projectRoute?: ProjectRoute;
 }): Promise<SessionCatalogIdentity | undefined> {
   const requestedCwd =
-    input.workspaces.cwdFor(input.scope) ?? input.controls.profileConfig.workspaces.default;
+    input.projectRoute?.project.cwdRealpath ??
+    input.workspaces.cwdFor(input.scope) ??
+    input.controls.profileConfig.workspaces.default;
   if (!requestedCwd) return undefined;
   const workspace = await resolveWorkingDirectory(requestedCwd);
   if (!workspace.ok) return undefined;
@@ -42,6 +47,9 @@ export async function commandSessionCatalogIdentity(input: {
     now: Date.now(),
     codexHome: input.controls.profileConfig.codex?.codexHome,
     inheritCodexHome: input.controls.profileConfig.codex?.inheritCodexHome,
+    projectRole: input.projectRoute?.role,
+    projectId: input.projectRoute?.project.id,
+    projectImplementerWrite: input.projectRoute?.project.implementerWrite,
   });
   if (!policy.ok) return undefined;
   return {

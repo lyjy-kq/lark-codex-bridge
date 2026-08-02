@@ -10,6 +10,10 @@ export interface FingerprintInputV2 {
   attachmentPolicyShapeDigest: string;
   codexHome?: string;
   inheritCodexHome: boolean;
+  /** 项目稳定 ID；仅项目路由存在时写入指纹。 */
+  projectId?: string;
+  /** 项目角色；用于隔离 planner、implementer 和 reviewer thread。 */
+  projectRole?: string;
 }
 
 export interface ResourceScopeDigestInput {
@@ -41,6 +45,8 @@ export function policyFingerprint(input: FingerprintInputV2): string {
     attachmentPolicyShapeDigest: input.attachmentPolicyShapeDigest,
     codexHome: input.codexHome ?? null,
     inheritCodexHome: input.inheritCodexHome,
+    ...(input.projectId ? { projectId: input.projectId } : {}),
+    ...(input.projectRole ? { projectRole: input.projectRole } : {}),
   });
 }
 

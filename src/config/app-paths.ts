@@ -14,6 +14,8 @@ export interface AppPaths {
   configFile: string;
   activeProfileFile: string;
   sessionsFile: string;
+  /** 已处理飞书消息 ID 的幂等去重文件。 */
+  messageIdsFile: string;
   workspacesFile: string;
   secretsFile: string;
   keystoreSaltFile: string;
@@ -57,6 +59,7 @@ export function resolveAppPaths(opts: ResolveAppPathsOptions = {}): AppPaths {
     configFile: join(rootDir, 'config.json'),
     activeProfileFile: join(rootDir, 'active-profile'),
     sessionsFile: join(profileDir, 'sessions.json'),
+    messageIdsFile: join(profileDir, 'message-ids.json'),
     workspacesFile: join(profileDir, 'workspaces.json'),
     secretsFile: join(profileDir, 'secrets.enc'),
     keystoreSaltFile: join(profileDir, '.keystore.salt'),

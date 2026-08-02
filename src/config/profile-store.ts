@@ -55,6 +55,7 @@ type StoredProfileConfig = Pick<
   | 'preferences'
   | 'access'
   | 'workspaces'
+  | 'projects'
   | 'permissions'
   | 'codex'
   | 'attachments'
@@ -93,6 +94,7 @@ function serializeProfileConfig(profile: ProfileConfig): StoredProfileConfig {
     preferences: profile.preferences,
     access: profile.access,
     workspaces: profile.workspaces,
+    ...(profile.projects ? { projects: profile.projects } : {}),
     permissions: profile.permissions,
     ...(profile.codex ? { codex: profile.codex } : {}),
     attachments: profile.attachments,

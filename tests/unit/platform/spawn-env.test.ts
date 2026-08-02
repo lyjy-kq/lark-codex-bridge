@@ -1,3 +1,7 @@
+/**
+ * 本文件验证跨平台子进程环境合并和 Codex app-server 启动方式。
+ */
+
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { mergeProcessEnv } from '../../../src/platform/spawn.js';
@@ -26,7 +30,7 @@ describe('platform spawn env', () => {
   it('adapters use cross-spawn without shell invocation', async () => {
     const [claudeSource, codexSource] = await Promise.all([
       readFile(new URL('../../../src/agent/claude/adapter.ts', import.meta.url), 'utf8'),
-      readFile(new URL('../../../src/agent/codex/adapter.ts', import.meta.url), 'utf8'),
+      readFile(new URL('../../../src/agent/codex/app-server-adapter.ts', import.meta.url), 'utf8'),
     ]);
 
     expect(claudeSource).toContain("from '../../platform/spawn'");

@@ -1,3 +1,10 @@
+/**
+ * 本文件定义飞书交互卡片的通用模板与渲染辅助函数。
+ *
+ * 各类命令通过这里生成状态、帮助、工作目录和会话恢复卡片，统一维护
+ * 卡片结构、按钮动作以及面向用户的中文说明。
+ */
+
 interface ButtonSpec {
   text: string;
   value: Record<string, unknown>;
@@ -177,32 +184,77 @@ export function resumeCard(cwd: string, entries: ResumeEntry[]): object {
   return shell('🔁 恢复历史会话', elements);
 }
 
-export function helpCard(agentName = 'Agent'): object {
+/** 生成帮助卡片，并按当前 agent 类型展示对应的原生命令。 */
+export function helpCard(agentName = 'Agent', options: { codex?: boolean } = {}): object {
   const escapedAgentName = escapeMd(agentName);
+  const codexCommands = options.codex
+    ? [
+        '',
+        '**Codex 原生命令**',
+        '- `/clear` — 清空当前会话，并让下一条任务创建新的 Codex thread',
+        '- `/model` — 查看当前模型、推理强度和可用选项；`/model <模型 ID> [推理强度]` 切换；`/model effort <推理强度>` 只切换推理强度；使用 `default` 恢复默认',
+        '- `/goal` — 查看目标；`/goal <目标>` 设置；`/goal clear` 清除',
+        '',
+        '**项目与角色（管理员）**',
+        '- `/project list` — 列出已登记项目',
+        '- `/project add <名称> <绝对路径>` — 登记本地项目目录',
+        '- `/project open <名称> [绝对路径]` — 创建项目群并绑定项目',
+        '- `/project bind <名称>` — 将当前群绑定到项目',
+        '- `/project status` — 查看当前项目、目录、角色和 thread',
+        '- `/project enable|disable <名称>` — 启用或停用项目',
+        '- `/project write <名称> on|off` — 开关 implementer 写权限',
+        '- `/project unbind` — 解除当前聊天的项目绑定',
+        '- `/role planner|implementer|reviewer` — 切换当前项目角色和独立 thread',
+      ]
+    : [];
   return shell('💡 使用帮助', [
     divMd(
       [
-        '**命令列表**',
+        '**会话与工作目录**',
         '',
-        '- `/new` `/reset` — 清空当前 chat 的会话',
-        '- `/new chat [name]` — 新建群+新会话，自动拉你进群',
-        '- `/resume [N]` — 列出并恢复历史会话（最多 N 条）',
-        '- `/cd <path>` — 切换工作目录（会重置 session）',
-        '- `/ws list|save <name>|use <name>|remove <name>` — 工作目录',
-        '- `/account` — 查看当前应用；`/account change` 换 appId/secret 并重连',
-        '- `/config` — 调整偏好、访问控制和 lark-cli 身份策略',
-        '- `/status` — 当前状态',
-        '- `/stop` — 结束当前正在跑的任务（也可点卡片底部 ⏹ 终止 按钮）',
-        '- `/stop comment:<scopeHash>` — 管理员停止云文档评论任务',
-        '- `/timeout [N|off|default]` — 当前 session 的探活分钟数,`/config` 改全局默认',
-        '- `/timeout comment:<scopeHash> N` — 管理员设置云文档评论任务探活',
-        '- `/ps` — 列出本机所有 bot,标识当前正在回复的那个',
-        '- `/exit <id|#>` — 关掉指定 bot(用 `/ps` 看 id/序号)',
-        '- `/reconnect` — 强制重连 WebSocket(网络抖动后 bot 没反应时用)',
-        `- \`/doctor [描述]\` — 把日志和描述交给 ${escapedAgentName} 自助诊断`,
+        '- `/new` 或 `/reset` — 清空当前聊天会话',
+        '- `/new chat [名称]` — 新建群聊和会话，并邀请当前用户',
+        '- `/resume [N]` — 查看最近 N 条可恢复会话（默认 5 条）',
+        '- `/resume use <候选 ID>` — 恢复 `/resume` 列出的会话',
+        ...codexCommands,
+        '- `/cd <绝对路径>` — 切换工作目录并重置会话（管理员）；项目群请用 `/project bind`',
+        '- `/ws` 或 `/ws list` — 列出当前聊天的命名工作目录（管理员）',
+        '- `/ws save <名称>` — 保存当前工作目录（管理员）',
+        '- `/ws use <名称>` — 切换到已保存的工作目录并重置会话（管理员）',
+        '- `/ws remove <名称>` — 删除命名工作目录（管理员；别名 `/ws rm`）',
+        '',
+        '**状态与运行控制**',
+        '- `/status` — 查看 profile、agent、目录、会话、权限和运行状态',
+        '- `/stop` — 停止当前聊天正在运行的任务',
+        '- `/stop <scope>` — 管理员停止指定 scope 的任务（云文档评论使用 `comment:<scopeHash>`）',
+        '- `/timeout` — 查看当前会话的 idle watchdog 设置',
+        '- `/timeout <1-120>` — 设置当前会话的 watchdog 分钟数',
+        '- `/timeout off` — 关闭当前会话 watchdog；`/timeout default` — 恢复全局默认',
+        '- `/timeout comment:<scopeHash> <分钟>` — 管理员设置云文档评论任务 watchdog',
+        '- `/reconnect [--wait]` — 管理员重连 WebSocket；`--wait` 会等待当前任务完成',
+        '- `/ps` — 管理员列出本机运行中的 bridge，并标出当前进程',
+        '- `/exit <ID|序号>` — 管理员停止 `/ps` 列出的指定 bridge 进程',
+        '',
+        '**账号与配置（管理员）**',
+        '- `/account` — 查看当前飞书应用信息',
+        '- `/account change` — 修改 App ID、App Secret 并重连',
+        '- `/config` — 打开配置卡片，调整回复方式、工具展示、权限和 lark-cli 身份',
+        '- `/doctor [描述]` — 运行低敏诊断；可附上问题现象',
+        '',
+        '**访问控制（管理员）**',
+        '- `/invite user @某人` — 允许用户私聊使用 bot',
+        '- `/invite admin @某人` — 添加管理员',
+        '- `/invite group` — 将当前群加入响应群名单',
+        '- `/invite all group` — 将 bot 所在的所有群加入响应群名单',
+        '- `/remove user @某人` — 移除私聊用户白名单',
+        '- `/remove admin @某人` — 移除管理员',
+        '- `/remove group` — 将当前群移出响应群名单',
+        '',
+        '**其他**',
+        '- `/doc` — 说明云文档评论中 @bot 的使用方式',
         '- `/help` — 本帮助',
         '',
-        `其他内容直接交给 ${escapedAgentName}。`,
+        `以上管理员命令仅限应用创建者或管理员；其他内容直接交给 ${escapedAgentName}。`,
       ].join('\n'),
     ),
     HR,

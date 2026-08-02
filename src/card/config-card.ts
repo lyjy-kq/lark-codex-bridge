@@ -1,3 +1,10 @@
+/**
+ * 本文件生成桥接器的配置表单和保存结果卡片。
+ *
+ * 表单中的运行边界与配置解析器保持同名，便于管理员在飞书内直接调整
+ * 并发、队列、输入、输出和刷新速率，而不必手工编辑 profile JSON。
+ */
+
 import { modelLabel, supportedModels } from '../agent/models';
 import type { KnownChat } from '../bot/lark-info';
 import type { AgentKind, LarkCliIdentityPreset, ProfileMode } from '../config/profile-schema';
@@ -14,6 +21,16 @@ export interface ConfigFormOpts {
   showToolCalls: boolean;
   cotMessages: CotMessagesMode;
   maxConcurrentRuns: number;
+  /** 单个 scope 的消息积压上限。 */
+  maxPendingMessages: number;
+  /** 单条入站消息的字符上限。 */
+  maxMessageChars: number;
+  /** 拼接后 prompt 的字符上限。 */
+  maxPromptChars: number;
+  /** 单次运行的输出字符上限。 */
+  maxOutputChars: number;
+  /** 流式输出的最小刷新间隔。 */
+  outputThrottleMs: number;
   /** 0 means "disabled". */
   runIdleTimeoutMinutes: number;
   requireMentionInGroup: boolean;
@@ -241,6 +258,76 @@ export function configFormCard(opts: ConfigFormOpts): object {
             {
               tag: 'markdown',
               content:
+                '\n**单会话积压消息上限**\n' +
+                '_同一个聊天在运行期间最多保留多少条待处理消息_\n' +
+                '_默认 50,范围 1-500,超出后拒绝新消息并提示稍后重试_',
+            },
+            {
+              tag: 'input',
+              name: 'max_pending_messages',
+              default_value: String(opts.maxPendingMessages),
+              placeholder: { tag: 'plain_text', content: '50' },
+              input_type: 'text',
+            },
+            {
+              tag: 'markdown',
+              content:
+                '\n**单条消息字符上限**\n' +
+                '_防止超长飞书消息占满内存和上下文_\n' +
+                '_默认 20000,范围 256-200000_',
+            },
+            {
+              tag: 'input',
+              name: 'max_message_chars',
+              default_value: String(opts.maxMessageChars),
+              placeholder: { tag: 'plain_text', content: '20000' },
+              input_type: 'text',
+            },
+            {
+              tag: 'markdown',
+              content:
+                '\n**Prompt 字符上限**\n' +
+                '_限制消息、引用、话题上下文和附件说明拼接后的总长度_\n' +
+                '_默认 100000,范围 1024-1000000_',
+            },
+            {
+              tag: 'input',
+              name: 'max_prompt_chars',
+              default_value: String(opts.maxPromptChars),
+              placeholder: { tag: 'plain_text', content: '100000' },
+              input_type: 'text',
+            },
+            {
+              tag: 'markdown',
+              content:
+                '\n**单次输出字符上限**\n' +
+                '_限制一次运行保留和发送给用户的过程/答案文本_\n' +
+                '_默认 200000,范围 1024-2000000_',
+            },
+            {
+              tag: 'input',
+              name: 'max_output_chars',
+              default_value: String(opts.maxOutputChars),
+              placeholder: { tag: 'plain_text', content: '200000' },
+              input_type: 'text',
+            },
+            {
+              tag: 'markdown',
+              content:
+                '\n**流式刷新间隔(毫秒)**\n' +
+                '_间隔越大越省飞书接口额度,间隔越小越实时_\n' +
+                '_默认 200,范围 50-5000;重连后生效_',
+            },
+            {
+              tag: 'input',
+              name: 'output_throttle_ms',
+              default_value: String(opts.outputThrottleMs),
+              placeholder: { tag: 'plain_text', content: '200' },
+              input_type: 'text',
+            },
+            {
+              tag: 'markdown',
+              content:
                 '\n**run 探活(分钟)**\n' +
                 '_agent 长时间没输出时自动 kill,防止假死_\n' +
                 '_0 = 关闭(默认),范围 1-120。可被 `/timeout` 在单个 scope 覆盖_',
@@ -256,7 +343,7 @@ export function configFormCard(opts: ConfigFormOpts): object {
               tag: 'markdown',
               content:
                 '\n**群里需要 @ bot**\n' +
-                '_是(默认):群和话题群里,不 @ bot 的消息不会触发回复,bot 不接群里聊天_\n' +
+                '_否(默认):群和话题群里,普通消息无需 @ bot 即可触发回复_\n' +
                 '_否:任何消息都会发给 agent(0.1.21 及更早版本的行为)_\n' +
                 '_私聊永远不需要 @;`@全员` 永远不响应_',
             },
@@ -265,8 +352,8 @@ export function configFormCard(opts: ConfigFormOpts): object {
               name: 'require_mention_in_group',
               initial_option: opts.requireMentionInGroup ? 'yes' : 'no',
               options: [
-                { text: { tag: 'plain_text', content: '是(默认)' }, value: 'yes' },
-                { text: { tag: 'plain_text', content: '否' }, value: 'no' },
+                { text: { tag: 'plain_text', content: '否(默认)' }, value: 'no' },
+                { text: { tag: 'plain_text', content: '是' }, value: 'yes' },
               ],
             },
             {
@@ -353,6 +440,11 @@ export function configSavedCard(opts: ConfigFormOpts): object {
             `**工具调用显示**:\`${opts.showToolCalls ? 'show' : 'hide'}\`\n` +
             `**COT 过程消息**:\`${cotLabel}\`\n` +
             `**并发上限**:\`${opts.maxConcurrentRuns}\`\n` +
+            `**单会话积压上限**:\`${opts.maxPendingMessages}\`\n` +
+            `**单条消息上限**:\`${opts.maxMessageChars} 字符\`\n` +
+            `**Prompt 上限**:\`${opts.maxPromptChars} 字符\`\n` +
+            `**输出上限**:\`${opts.maxOutputChars} 字符\`\n` +
+            `**流式刷新间隔**:\`${opts.outputThrottleMs} ms\`\n` +
             `**run 探活**:\`${opts.runIdleTimeoutMinutes > 0 ? `${opts.runIdleTimeoutMinutes} 分钟` : '关闭'}\`\n` +
             `**群里需要 @ bot**:\`${opts.requireMentionInGroup ? '是' : '否'}\`\n\n` +
             `**lark-cli 身份策略**:\`${opts.mode === 'team' ? '只允许应用身份(团队版强制)' : opts.larkCliIdentity === 'user-default' ? '允许用户身份' : '只允许应用身份'}\`\n\n` +

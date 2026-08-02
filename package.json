@@ -3,6 +3,7 @@
   "version": "0.6.4",
   "description": "Bridge Feishu/Lark messenger with local CLI coding agents",
   "type": "module",
+  "main": "desktop-tray/main.cjs",
   "packageManager": "pnpm@10.33.0",
   "publishConfig": {
     "access": "public",
@@ -30,22 +31,31 @@
     "bin",
     "README.md",
     "README.zh.md",
+    "scripts",
     "LICENSE"
   ],
   "scripts": {
     "dev": "tsup --watch",
     "build:web": "vite build web",
-    "build": "pnpm build:web && tsup",
+    "build:core": "pnpm build:web && tsup",
+    "build:tray:icon": "powershell -NoProfile -ExecutionPolicy Bypass -File desktop-tray/scripts/make-tray-icon.ps1",
+    "build:tray:bridge": "node desktop-tray/scripts/build-tray-bridge.mjs",
+    "build:tray:renderer": "vite build --config desktop-tray/vite.renderer.config.ts",
+    "build": "pnpm build:tray",
+    "build:tray": "pnpm build:core && pnpm build:tray:icon && pnpm build:tray:bridge && pnpm build:tray:renderer && electron-builder --win --config desktop-tray/electron-builder.yml",
+    "tray:dev": "pnpm build:tray:icon && pnpm build:tray:bridge && pnpm build:tray:renderer && electron desktop-tray/main.cjs",
+    "typecheck:tray": "tsc --noEmit -p desktop-tray/renderer/tsconfig.json",
     "typecheck": "tsc --noEmit",
     "pretest": "pnpm build:web",
     "test": "vitest run",
     "test:unit": "vitest run tests/unit --passWithNoTests",
     "test:integration": "vitest run tests/integration --passWithNoTests",
     "test:process": "vitest run tests/process --passWithNoTests",
+    "verify:codex-real": "node scripts/verify-codex-app-server.mjs",
     "ci:local": "git diff --check && pnpm test && pnpm typecheck && pnpm build",
-    "ci:platform": "pnpm test && pnpm typecheck && pnpm build",
-    "prepare": "npm run build",
-    "prepublishOnly": "pnpm typecheck && pnpm build"
+    "ci:platform": "pnpm test && pnpm typecheck && pnpm build:core",
+    "prepare": "pnpm build:core",
+    "prepublishOnly": "pnpm typecheck && pnpm build:core"
   },
   "dependencies": {
     "@clack/prompts": "^1.4.0",
@@ -76,6 +86,9 @@
     "@vitejs/plugin-react": "^6.0.3",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "electron": "^43.2.0",
+    "electron-builder": "^26.15.3",
+    "esbuild": "^0.28.1",
     "lucide-react": "^1.24.0",
     "qrcode.react": "^4.2.0",
     "react": "^19.2.7",
@@ -94,9 +107,46 @@
   },
   "pnpm": {
     "onlyBuiltDependencies": [
+      "electron",
       "esbuild",
       "protobufjs"
     ]
+  },
+  "build": {
+    "appId": "ai.lark-channel-bridge.tray",
+    "productName": "LarkChannelBridge",
+    "asar": true,
+    "npmRebuild": false,
+    "directories": {
+      "output": "release/exe",
+      "buildResources": "desktop-tray/assets"
+    },
+    "files": [
+      "desktop-tray/main.cjs",
+      "desktop-tray/preload.cjs",
+      "desktop-tray/assets/**/*",
+      "desktop-tray/renderer/**/*",
+      "desktop-tray/build/renderer/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "desktop-tray/build/bridge-cli.cjs",
+        "to": "bridge/bridge-cli.cjs"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "desktop-tray/assets/icon.ico",
+      "requestedExecutionLevel": "asInvoker"
+    }
   },
   "keywords": [
     "feishu",

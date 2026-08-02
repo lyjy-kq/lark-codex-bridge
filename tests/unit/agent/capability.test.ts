@@ -1,3 +1,7 @@
+/**
+ * 本文件验证 Claude 和 Codex agent 能力声明与会话能力契约。
+ */
+
 import { describe, expect, it } from 'vitest';
 import { BRIDGE_SYSTEM_PROMPT } from '../../../src/agent/bridge-system-prompt';
 import { claudeCapability, codexCapability } from '../../../src/agent/capability';
@@ -43,7 +47,7 @@ describe('agent capability contract', () => {
       agentId: 'codex',
       sessionKind: 'codex-thread',
       promptInjection: 'stdin-prefix',
-      supportsNativeHistory: false,
+      supportsNativeHistory: true,
       systemPrompt: BRIDGE_SYSTEM_PROMPT,
       permissions: {
         maxAccess: 'workspace',

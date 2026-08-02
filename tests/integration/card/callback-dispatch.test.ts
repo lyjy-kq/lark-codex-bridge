@@ -1,3 +1,10 @@
+/**
+ * 本文件验证飞书卡片回调的命令分发、参数还原与签名校验行为。
+ *
+ * 除代理自定义回调外，还覆盖内置卡片向根命令传递参数的路径，确保
+ * 模型卡片等直接操作不会丢失用户点选的值。
+ */
+
 import type { CardActionEvent } from '@larksuite/channel';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ActiveRuns } from '../../../src/bot/active-runs.js';
@@ -43,6 +50,15 @@ describe('signed card callback dispatch', () => {
     });
 
     expect(deniedRun.stopped).toBe(false);
+  });
+
+  /** 验证根命令卡片可直接把 `arg` 还原为命令参数。 */
+  it('passes root command callback arguments to the command handler', async () => {
+    const h = await createHarness();
+
+    await h.dispatch({ cmd: 'timeout', arg: 'off' });
+
+    expect(h.sessions.getIdleTimeoutMinutes('oc_group')).toBe(0);
   });
 
   it('forwards signed bridge callbacks without leaking auth fields into the agent payload', async () => {

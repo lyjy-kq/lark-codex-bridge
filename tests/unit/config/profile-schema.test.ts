@@ -131,7 +131,7 @@ describe('profile schema', () => {
       allowedUsers: [],
       allowedChats: [],
       admins: [],
-      requireMentionInGroup: true,
+      requireMentionInGroup: false,
     });
   });
 

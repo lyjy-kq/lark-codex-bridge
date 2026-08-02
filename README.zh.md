@@ -17,6 +17,94 @@
 - **图片 / 文件**：直接发给 bot，bridge 下载到本地后交给本机 agent 处理。
 - **卡片按钮**：`/help`、`/ws list`、`/status` 返回可点击的交互卡片。
 
+### Codex app-server、项目和角色
+
+当 profile 使用 Codex 时，bridge 的实际后端是长期协议接口 `codex app-server --listen stdio://`，不是一次性执行的 `codex exec`。bridge 会复用本机 Codex 登录状态和 `CODEX_HOME`，同时通过项目路径白名单、角色权限和项目级队列限制运行范围。
+
+Codex profile 支持以下原生命令：
+
+| 命令 | 作用 |
+|---|---|
+| `/resume` | 查看当前工作区的历史 thread；使用 `/resume use <候选编号>` 恢复 |
+| `/model` | 打开可点击的模型与推理强度卡片；卡片内可直接切换模型、强度或恢复默认。文本命令 `/model <模型 ID> [推理强度]`、`/model effort <推理强度>`、`/model default` 和 `/model effort default` 仍然可用 |
+| `/goal` | 查询当前 thread 的 goal；直接跟目标文本设置，使用 `/goal clear` 清除 |
+| `/clear` | 中断当前运行、归档旧 thread，并标记下一条任务创建新的 thread |
+
+这些状态按聊天、项目和角色持久化。bridge 重启后会恢复已绑定的 thread、模型覆盖和 clear 状态。
+
+项目群使用登记后的固定目录，不允许普通消息临时指定任意本机路径。管理员可以先登记项目，或在创建项目群时一次性提交路径：
+
+```text
+/project list
+/project add <名称> <绝对路径>
+/project open <项目名称> [绝对路径]
+/project bind <项目名称>
+/project status
+/project enable <项目名称>
+/project disable <项目名称>
+/project write <项目名称> on|off
+/project unbind
+/role planner
+/role implementer
+/role reviewer
+```
+
+典型流程：
+
+1. 在私聊中执行 `/project open 面试模拟 D:\\code\\resume-private\\.vscode`，bridge 会创建同名群聊、邀请发送者和 bot，并自动绑定项目目录。
+2. 也可以先执行 `/project add resume D:\\code\\resume-private`，再执行 `/project open resume`；或者在已有群聊中执行 `/project bind resume`。
+3. 在项目群中发送普通消息开始任务；未绑定项目的群聊不会启动 Codex。
+4. 使用 `/role planner` 进行只读规划，使用 `/role implementer` 实施，使用 `/role reviewer` 进行只读审查；管理员可用 `/project write resume off` 关闭指定项目的 implementer 写权限。
+
+每个项目的三个角色使用独立 Codex thread；`planner` 和 `reviewer` 默认只读，`implementer` 是否允许写入由项目策略控制。项目级 FIFO 队列会串行化同一项目的任务，不同项目仍可并行。
+
+在 profile 配置中设置项目路径白名单。直接修改配置文件后需要重启对应 profile：
+
+```json
+{
+  "profiles": {
+    "codex": {
+      "agentKind": "codex",
+      "projects": {
+        "allowedRoots": ["D:\\code"]
+      }
+    }
+  }
+}
+```
+
+`/project add` 的项目实际目录必须位于 `projects.allowedRoots` 的根目录下；配置为空数组时拒绝新增项目，未配置该字段时回退到 profile 默认 workspace。`/project open <名称> <绝对路径>` 是管理员显式提交路径的快捷入口，会执行目录存在性和高风险路径校验后直接登记。项目群绑定后，`/cd` 和 `/ws` 不能绕过项目目录。
+
+真实验收必须使用当前源码构建出的本地版本，不能误用已经安装的旧全局包：
+
+```bash
+pnpm build
+node ./bin/lark-channel-bridge.mjs run --profile codex
+```
+
+启动前可以确认本机 Codex 版本和 app-server 入口：
+
+```bash
+codex --version
+codex app-server --help
+```
+
+当前协议基线是 Codex CLI `0.146.0`。升级 Codex 后应重新验证初始化、thread、turn、恢复、中断和模型查询。旧配置字段 `ignoreUserConfig`、`ignoreRules` 仍为兼容字段，当前不代表 bridge 能把它们映射成 app-server 的同名参数。
+
+仓库提供可重复的真实 app-server 验收脚本。它使用临时工作目录，不打印凭据或完整 thread ID：
+
+```bash
+pnpm verify:codex-real
+```
+
+Windows 如果自动发现不到可执行文件，可显式指定 `codex.exe`：
+
+```powershell
+pnpm verify:codex-real -- --binary D:\path\to\codex.exe
+```
+
+完整的本地构建、真实飞书验收、备份和回滚流程见仓库根目录的 [`部署、备份与验收.md`](../部署、备份与验收.md)。
+
 ## 前置条件
 
 - Node.js **>= 20.12.0**
@@ -159,7 +247,7 @@ lark-channel-bridge profile export <name> --include-secrets --yes
 | `/doctor [描述]` | 执行低敏诊断 |
 | `/help` | 帮助卡片 |
 
-私聊不需要 @。群和话题群默认必须 `@bot`；`@all` 会被忽略。支持的云文档评论里 @bot 就会触发回复。
+私聊和群聊都不需要 @。群和话题群的普通消息默认会触发回复；`@all` 会被忽略。支持的云文档评论里 @bot 就会触发回复。
 
 ## 回复展示与 COT
 
@@ -238,7 +326,7 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 
 ## 访问控制
 
-**聊天访问默认是私有的：开箱即用时，只有"你"能在私聊和群聊里用这个 bot。** 这里的"你" = 创建 / 拥有这个飞书应用的人（也就是扫码把 bot 建起来的那位）。bot 会自动从飞书查出谁是应用 owner，所以**一个人用聊天入口完全不用配置**——你私聊它、在任意群里 @它都正常工作，其他人的聊天消息会被静默忽略（bot 不会回"你没权限"，免得暴露自己的存在）。云文档评论按文档权限生效，见下文。
+**聊天访问默认面向当前个人使用场景开放群聊普通消息。** 只有应用创建者能执行管理命令；群聊中的普通消息无需 @ bot 即可触发回复。云文档评论按文档权限生效，见下文。
 
 想让别的同事或某些群也能用，就把他们加进下面三类名单：
 
@@ -266,8 +354,8 @@ bridge 会检查所选目录存在、是目录，并且不是 `/`、Home 根、�
 ### 还需要知道的
 
 - 改完**下一条消息**就生效，不用重启。
-- **群里默认要先 @bot 才会回**（私聊不用 @）。这是另一个独立开关（`/config` →"群里需要 @ bot"），和上面的名单是两回事。
-- 陌生人发消息一律静默丢弃，不会有任何回复。唯一的例外：有人在一个还没开放的群里 @bot，bot 会回一句友好提示，告诉他可以让管理员发 `/invite group` 开放这个群。
+- **群里默认不需要 @bot**。这是另一个独立开关（`/config` →"群里需要 @ bot"）；如果需要安静模式，可以改为需要 @。
+- 群聊普通消息默认开放；`/config`、`/invite`、`/project` 等管理命令仍只允许应用创建者或管理员执行。
 - 云文档评论按文档权限生效：能在支持的文档里评论并 @bot 的人可以触发回复。
 
 ### 高级：直接改配置文件
@@ -321,7 +409,9 @@ pnpm typecheck
 pnpm build
 ```
 
-`pnpm test` 包含 unit、integration 和 process-level adapter 测试。CI 在 macOS、Ubuntu、Windows 上执行 `pnpm install --frozen-lockfile`、`pnpm test`、`pnpm typecheck` 和 `pnpm build`。
+`pnpm test` 包含 unit、integration 和 process-level adapter 测试。跨平台 CI 在 macOS、Ubuntu、Windows 上执行 `pnpm install --frozen-lockfile`、`pnpm test`、`pnpm typecheck` 和 `pnpm build:core`。
+
+`pnpm build` 会完整更新 Web、Node bridge、托盘渲染器并生成 Windows portable exe，产物位于 `release/exe`。只需要更新跨平台核心产物时使用 `pnpm build:core`。
 
 ## 可选：遥测（Telemetry）
 

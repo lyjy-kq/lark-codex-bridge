@@ -10,12 +10,12 @@ describe('Claude IM regression boundaries', () => {
     vi.useRealTimers();
   });
 
-  it('keeps p2p unrestricted while group and topic chats require a direct bot mention by default', () => {
+  it('keeps p2p unrestricted while group and topic chats accept undirected messages by default', () => {
     const cfg = {
       accounts: { app: { id: 'app-id', secret: 'secret', tenant: 'feishu' as const } },
     };
 
-    expect(getRequireMentionInGroup(cfg)).toBe(true);
+    expect(getRequireMentionInGroup(cfg)).toBe(false);
   });
 
   it('keeps markdown as the default reply mode and card as the explicit stop-button mode', () => {
@@ -53,7 +53,7 @@ describe('Claude IM regression boundaries', () => {
     ]);
   });
 
-  it('documents the private intake policy that drops @all and undirected group chatter', async () => {
+  it('documents the private intake policy that drops @all but accepts undirected group chatter', async () => {
     const source = await readFile(join(process.cwd(), 'src/bot/channel.ts'), 'utf8');
 
     expect(source).toContain('respondToMentionAll: false');

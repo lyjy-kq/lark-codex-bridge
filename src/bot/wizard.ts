@@ -1,5 +1,6 @@
 import { registerApp } from '@larksuite/channel';
 import qrcode from 'qrcode-terminal';
+import { GROUP_MSG_SCOPE } from './app-scope';
 import type { AppConfig, TenantBrand } from '../config/schema';
 
 export interface ScopeGrantLink {
@@ -59,6 +60,8 @@ export async function runRegistrationWizard(): Promise<AppConfig> {
 
   const result = await registerApp({
     source: 'lark-channel-bridge',
+    // 首次创建应用时直接申请接收群聊中未 @ 机器人的消息权限。
+    addons: { scopes: { tenant: [GROUP_MSG_SCOPE] } },
     onQRCodeReady: (info) => {
       console.log('请用飞书 App 扫描以下二维码完成应用创建：\n');
       qrcode.generate(info.url, { small: true });
@@ -91,8 +94,8 @@ export async function runRegistrationWizard(): Promise<AppConfig> {
   // runtime from the Lark application API (`application/v6/applications`),
   // and the QR scanner is naturally the app's owner, so they'll get
   // unconditional bypass on the very first message — no config edit needed.
-  // `allowedUsers` / `allowedChats` / `admins` stay empty (= nobody outside
-  // the creator) until the operator tightens via `/config`.
+  // `allowedUsers` / `allowedChats` / `admins` stay empty; the creator can
+  // tighten administrator access later through `/config`.
   if (operatorOpenId) {
     console.log(`  Creator: ${operatorOpenId} (Lark 应用 owner，自动豁免所有访问控制)`);
   } else {

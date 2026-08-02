@@ -53,14 +53,14 @@ export function canUseGroup(
   if (isCreator(controls, senderId)) return allow('owner');
   if (profile.mode === 'team') return allow('allowed-team');
   if (profile.access.admins.includes(senderId)) return allow('allowed-admin');
-  if (profile.access.allowedChats.includes(chatId)) return allow('allowed-chat');
-  return deny('denied-chat');
+  // 当前 profile 的群聊场景仅面向机器人和操作者，因此普通群消息默认开放。
+  // 保留 chatId 参数和 allowedChats 字段，兼容现有配置、状态展示与管理命令。
+  void chatId;
+  return allow('allowed-chat');
 }
 
 /**
- * Whether a group message must @-mention the bot to be handled. A per-chat
- * override (profile.access.chatRequireMention[chatId]) takes priority over the
- * global requireMentionInGroup (from cfg). p2p chats never call this.
+ * 判断群消息是否必须 @机器人。单群覆盖优先于全局配置，私聊不会调用此函数。
  */
 export function requireMentionForChat(
   profile: ProfileConfig,

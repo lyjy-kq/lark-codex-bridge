@@ -1,0 +1,26 @@
+# 托盘 exe 打包配置。
+# 功能：产出 Windows x64 portable 单文件，并把 bridge CLI 放到 resources/bridge 下。
+appId: ai.lark-channel-bridge.tray
+productName: LarkChannelBridge
+asar: true
+npmRebuild: false
+directories:
+  output: release/exe
+  buildResources: desktop-tray/assets
+files:
+  - desktop-tray/main.cjs
+  - desktop-tray/preload.cjs
+  - desktop-tray/assets/**/*
+  - desktop-tray/renderer/**/*
+  - desktop-tray/build/renderer/**/*
+  - package.json
+extraResources:
+  - from: desktop-tray/build/bridge-cli.cjs
+    to: bridge/bridge-cli.cjs
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+  icon: desktop-tray/assets/icon.ico
+  requestedExecutionLevel: asInvoker

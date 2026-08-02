@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { registerApp } from '@larksuite/channel';
 import { resolveAppPaths } from '../config/app-paths';
+import { GROUP_MSG_SCOPE } from '../bot/app-scope';
 import { loadRootConfig } from '../config/profile-store';
 import type { TenantBrand } from '../config/schema';
 import type { AgentKind } from '../config/profile-schema';
@@ -88,6 +89,8 @@ export async function startQrRegistration(rootDir?: string): Promise<{
     let readied = false;
     registerApp({
       source: 'lark-channel-bridge',
+      // Web 首次创建应用也申请非 @ 群消息权限，保持与终端向导一致。
+      addons: { scopes: { tenant: [GROUP_MSG_SCOPE] } },
       onQRCodeReady: (info) => {
         session.qrUrl = info.url;
         session.expireIn = info.expireIn;

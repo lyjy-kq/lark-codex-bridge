@@ -70,7 +70,7 @@ export type LarkCliIdentityPreset = 'bot-only' | 'user-default';
  *   - `personal` (default, the status quo): only owner + allowlisted
  *     users/chats can use the bot; the CLI may carry owner's personal (user)
  *     authorization per {@link LarkCliConfig.identityPreset}.
- *   - `team`: anyone can @-use the bot (no allowlist gating), and the CLI is
+ *   - `team`: anyone can use the bot (no allowlist gating), and the CLI is
  *     forced to `bot-only` so it never carries owner's personal authorization.
  *
  * The two behaviors are intentionally bound to one switch, not two configs.
@@ -109,6 +109,10 @@ export interface ProfileConfig {
   workspaces: {
     default?: string;
   };
+  /** 项目注册允许使用的本地路径根目录；未配置时由运行时回退到默认 workspace。 */
+  projects?: {
+    allowedRoots: string[];
+  };
   sandbox: SandboxConfig;
   permissions: PermissionConfig;
   permissionSource?: PermissionSource;
@@ -145,13 +149,15 @@ export interface RootConfig {
 
 export interface CreateDefaultProfileConfigInput {
   agentKind: AgentKind;
-  /** Deployment mode. Default 'personal'. */
+  /** 部署模式；默认 personal，但群聊普通消息默认开放。 */
   mode?: ProfileMode;
   accounts: {
     app: AppCredentials;
   };
   preferences?: AppPreferences;
   access?: Partial<ProfileAccess>;
+  /** 项目注册允许使用的本地路径根目录。 */
+  projects?: ProfileConfig['projects'];
   sandbox?: Partial<SandboxConfig>;
   permissions?: Partial<PermissionConfig>;
   codex?: CodexConfig;
@@ -187,6 +193,9 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
       trustedRoots?: unknown;
       riskFlags?: unknown;
     };
+    projects?: {
+      allowedRoots?: unknown;
+    };
     sandbox?: Partial<SandboxConfig>;
     permissions?: Partial<PermissionConfig>;
     codex?: CodexConfig & { flags?: unknown };
@@ -217,6 +226,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
   });
   const sandbox = permissionsToLegacySandbox(permissions);
   const workspaces = normalizeWorkspaces(raw.workspaces);
+  const projects = normalizeProjects(raw.projects);
   const comments = normalizeComments(raw.comments);
   const larkCli = normalizeLarkCli(raw.larkCli);
 
@@ -229,6 +239,7 @@ export function normalizeProfileConfig(input: unknown): ProfileConfig {
     preferences,
     access,
     workspaces,
+    ...(projects ? { projects } : {}),
     sandbox,
     permissions,
     permissionSource,
@@ -295,7 +306,7 @@ function normalizeAccess(
     allowedUsers: stringArray(access?.allowedUsers),
     allowedChats: stringArray(access?.allowedChats),
     admins: stringArray(access?.admins),
-    requireMentionInGroup: access?.requireMentionInGroup ?? legacyRequireMentionInGroup ?? true,
+    requireMentionInGroup: access?.requireMentionInGroup ?? legacyRequireMentionInGroup ?? false,
     // Omit when empty so configs without per-chat overrides stay clean.
     ...(Object.keys(chatRequireMention).length > 0 ? { chatRequireMention } : {}),
   };
@@ -321,6 +332,15 @@ function normalizeWorkspaces(input: {
     ? input.default.trim()
     : undefined;
   return defaultWorkspace ? { default: defaultWorkspace } : {};
+}
+
+/** 规范化项目路径白名单；空数组也保留，表示管理员尚未开放项目根目录。 */
+function normalizeProjects(input: { allowedRoots?: unknown } | undefined): ProfileConfig['projects'] {
+  if (!input || !Array.isArray(input.allowedRoots)) return undefined;
+  const allowedRoots = input.allowedRoots.filter(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0,
+  );
+  return { allowedRoots };
 }
 
 function normalizeCodex(input: CodexConfig & { flags?: unknown }): CodexConfig {

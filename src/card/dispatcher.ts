@@ -1,3 +1,10 @@
+/**
+ * 本文件负责验证并分发飞书交互卡片的回调事件。
+ *
+ * 内置卡片操作会被还原为对应命令参数后复用命令处理器；代理自定义回调
+ * 则在通过签名校验后转发到当前会话的待处理队列。
+ */
+
 import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
@@ -12,6 +19,7 @@ import type { RunExecutor } from '../runtime/run-executor';
 import type { SessionCatalog } from '../session/catalog';
 import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
+import type { ProjectStore } from '../project/store';
 import { commandSessionCatalogIdentity } from '../bot/session-catalog-identity';
 import { lookupMessageThreadId } from '../bot/thread-id';
 
@@ -30,6 +38,8 @@ export interface CardDispatchDeps {
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
   workspaces: WorkspaceStore;
+  /** 项目注册表，用于项目命令和绑定路由。 */
+  projectStore?: ProjectStore;
   activeRuns: ActiveRuns;
   agent: AgentAdapter;
   processPool?: ProcessPool;
@@ -90,6 +100,10 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
     log.info('cardAction', 'cmd', { cmd, scope });
     const msg = makeFakeMsg(deps.evt, threadId);
 
+    const projectResolution = deps.projectStore
+      ? await deps.projectStore.resolveScope(scope)
+      : undefined;
+    const commandProjectRoute = projectResolution?.ok ? projectResolution.route : undefined;
     const ctx: CommandContext = {
       channel: deps.channel,
       msg,
@@ -104,8 +118,12 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
         workspaces: deps.workspaces,
         controls: deps.controls,
         access: accessDecision,
+        projectRoute: commandProjectRoute,
       }),
       workspaces: deps.workspaces,
+      projectStore: deps.projectStore,
+      projectRoute: commandProjectRoute,
+      projectResolution,
       activeRuns: deps.activeRuns,
       agent: deps.agent,
       processPool: deps.processPool,
@@ -237,15 +255,22 @@ function isSignedBridgeCallback(payload: Record<string, unknown>): boolean {
   return BRIDGE_CALLBACK_MARKER in payload || typeof payload.bridge_token === 'string';
 }
 
-/** Turn a button payload like {cmd:'ws.use', name:'proj-a'} into the arg
- * string the text-command handler expects: 'use proj-a'. Accepts `arg`
- * (preferred, generic) or `name` (legacy ws cards). */
+/**
+ * 将卡片按钮载荷还原成文本命令处理器需要的参数字符串。
+ *
+ * `cmd: 'ws.use', name: 'proj-a'` 会还原为 `use proj-a`；根命令也可
+ * 直接携带 `arg`，例如模型卡片的 `cmd: 'model', arg: 'model-id high'`。
+ *
+ * @param sub `cmd` 中去掉根命令后的子命令部分。
+ * @param payload 飞书按钮携带的完整回调值对象。
+ * @returns 可直接传入命令处理器的参数字符串。
+ */
 function composeArgs(sub: string, payload: Record<string, unknown>): string {
-  if (!sub) return '';
   const arg =
     (typeof payload.arg === 'string' && payload.arg) ||
     (typeof payload.name === 'string' && payload.name) ||
     '';
+  if (!sub) return arg;
   return arg ? `${sub} ${arg}` : sub;
 }
 

@@ -8,6 +8,7 @@ import {
   type CodexSandboxMode,
 } from '../config/permissions';
 import type { ProfileConfig } from '../config/profile-schema';
+import type { ProjectRole } from '../project/types';
 import type { AccessDecision } from './access';
 import {
   accessPolicyDigest,
@@ -54,6 +55,12 @@ export interface RunPolicyInput {
   now: number;
   codexHome?: string;
   inheritCodexHome?: boolean;
+  /** 项目角色；规划和审查角色会被强制限制为只读。 */
+  projectRole?: ProjectRole;
+  /** 项目稳定 ID；参与策略指纹以隔离同目录下的不同项目注册。 */
+  projectId?: string;
+  /** 项目是否允许 implementer 角色写入目录。 */
+  projectImplementerWrite?: boolean;
   ttlMs?: number;
 }
 
@@ -104,9 +111,17 @@ export function evaluateRunPolicy(input: RunPolicyInput): RunPolicyResult {
     return reject('required-attachment-rejected', '必需附件未通过校验，已拒绝运行。');
   }
 
+  const roleReadOnly =
+    input.projectRole === 'planner' ||
+    input.projectRole === 'reviewer' ||
+    (input.projectRole === 'implementer' && input.projectImplementerWrite === false);
+  const defaultAccess = roleReadOnly
+    ? 'read-only'
+    : input.profileConfig.permissions.defaultAccess;
+  const maxAccess = roleReadOnly ? 'read-only' : input.profileConfig.permissions.maxAccess;
   const accessMode = clampAccess(
-    input.profileConfig.permissions.defaultAccess,
-    input.profileConfig.permissions.maxAccess,
+    defaultAccess,
+    maxAccess,
     input.capability.permissions.maxAccess,
   );
   const sandbox = accessToCodexSandbox(accessMode);
@@ -146,6 +161,8 @@ export function evaluateRunPolicy(input: RunPolicyInput): RunPolicyResult {
       attachmentPolicyShapeDigest: attachmentDigest,
       codexHome: input.codexHome,
       inheritCodexHome: input.inheritCodexHome ?? false,
+      projectId: input.projectId,
+      projectRole: input.projectRole,
     }),
   };
 }

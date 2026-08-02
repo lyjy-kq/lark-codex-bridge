@@ -1,4 +1,5 @@
 import pkg from '../../package.json';
+import { join } from 'node:path';
 import { startChannel as realStartChannel, type BridgeChannel } from '../bot/channel';
 import type { Controls } from '../commands';
 import type { AppPaths } from '../config/app-paths';
@@ -10,6 +11,7 @@ import { refreshOwnerControls } from '../policy/owner';
 import { SessionStore } from '../session/store';
 import { SessionCatalog } from '../session/catalog';
 import { WorkspaceStore } from '../workspace/store';
+import { ProjectStore } from '../project/store';
 import { preFlightChecks } from '../cli/preflight';
 import {
   assertReconnectAgentKindUnchanged,
@@ -77,6 +79,7 @@ class ManagedProfile {
     private sessions: SessionStore,
     private sessionCatalog: SessionCatalog,
     private workspaces: WorkspaceStore,
+    private projectStore: ProjectStore,
     private startChannelFn: StartChannelFn,
     private onExitCommand: (profile: string) => void,
   ) {}
@@ -117,6 +120,7 @@ class ManagedProfile {
         sessions: this.sessions,
         sessionCatalog: this.sessionCatalog,
         workspaces: this.workspaces,
+        projectStore: this.projectStore,
         controls: this.controls,
         appPaths: this.appPaths,
       });
@@ -231,6 +235,7 @@ class ManagedProfile {
         sessions: this.sessions,
         sessionCatalog: this.sessionCatalog,
         workspaces: this.workspaces,
+        projectStore: this.projectStore,
         controls: nextControls,
         appPaths: nextRuntime.appPaths,
       });
@@ -343,6 +348,13 @@ export class Supervisor {
     await sessionCatalog.load();
     const workspaces = new WorkspaceStore(appPaths.workspacesFile);
     await workspaces.load();
+    const defaultProjectRoot =
+      profileConfig.workspaces.default ?? appPaths.defaultWorkspaceDir;
+    const projectRoots = profileConfig.projects?.allowedRoots ?? [defaultProjectRoot];
+    const projectStore = new ProjectStore(join(appPaths.profileDir, 'projects.json'), {
+      allowedRoots: projectRoots,
+    });
+    await projectStore.load();
 
     const managed = new ManagedProfile(
       appPaths.profile,
@@ -354,6 +366,7 @@ export class Supervisor {
       sessions,
       sessionCatalog,
       workspaces,
+      projectStore,
       this.startChannelFn,
       (p) => void this.stopProfile(p).catch(() => undefined),
     );

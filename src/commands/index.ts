@@ -1,9 +1,24 @@
+/**
+ * 本文件实现飞书消息可调用的桥接器命令及其状态管理逻辑。
+ *
+ * 命令层统一负责权限检查后的回复、会话操作、Codex 原生命令调用，
+ * 并将可交互操作委托给卡片渲染器和回调分发器。
+ */
+
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
+import { isMissingCodexThreadError } from '../agent/codex/app-server';
+import type {
+  NativeCommandClient,
+  NativeGoalSummary,
+  NativeModelSummary,
+  NativeReasoningEffortOption,
+  NativeThreadSettingsUpdate,
+} from '../agent/native-commands';
 import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
@@ -21,6 +36,7 @@ import {
   groupMsgScopeGrantCard,
   groupMsgScopeGrantedCard,
 } from '../card/config-card';
+import { codexModelCard } from '../card/model-card';
 import { GROUP_MSG_SCOPE, hasGroupMsgScope } from '../bot/app-scope';
 import { requestScopeGrantLink } from '../bot/wizard';
 import { forgetManagedCard, sendManagedCard, updateManagedCard } from '../card/managed';
@@ -30,7 +46,12 @@ import {
   getAgentStopGraceMs,
   getCotMessages,
   getMaxConcurrentRuns,
+  getMaxMessageChars,
+  getMaxOutputChars,
+  getMaxPendingMessages,
+  getMaxPromptChars,
   getMessageReplyMode,
+  getOutputThrottleMs,
   getRequireMentionInGroup,
   getRunIdleTimeoutMs,
   getShowToolCalls,
@@ -81,6 +102,10 @@ import type { WorkspaceStore } from '../workspace/store';
 import { createBoundChat, defaultChatName } from '../bot/group';
 import { fetchKnownChats, type KnownChat } from '../bot/lark-info';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
+import type { ProjectStore } from '../project/store';
+import { ProjectStoreError } from '../project/store';
+import { isProjectRole, type ProjectRole, type ProjectRouteResolution } from '../project/types';
+import type { SandboxMode } from '../config/profile-schema';
 
 export interface Controls {
   profile: string;
@@ -125,6 +150,12 @@ export interface CommandContext {
   sessionCatalog?: SessionCatalog;
   sessionCatalogIdentity?: SessionCatalogIdentity;
   workspaces: WorkspaceStore;
+  /** 项目注册表；存在时群聊路由只允许访问已绑定项目。 */
+  projectStore?: ProjectStore;
+  /** 当前 scope 解析出的项目目录、角色和角色 thread。 */
+  projectRoute?: import('../project/types').ProjectRoute;
+  /** 当前项目绑定的完整解析结果；失败时禁止命令回退到默认目录。 */
+  projectResolution?: ProjectRouteResolution;
   agent: AgentAdapter;
   activeRuns: ActiveRuns;
   processPool?: ProcessPool;
@@ -162,6 +193,9 @@ const RESUME_APPLIED_REPLY = '已完成，请继续发送下一条消息。';
 const handlers: Record<string, Handler> = {
   '/new': handleNew,
   '/reset': handleNew,
+  '/clear': handleClear,
+  '/model': handleModel,
+  '/goal': handleGoal,
   '/cd': handleCd,
   '/ws': handleWs,
   '/resume': handleResume,
@@ -178,6 +212,8 @@ const handlers: Record<string, Handler> = {
   '/doc': handleDoc,
   '/invite': handleInvite,
   '/remove': handleRemove,
+  '/project': handleProject,
+  '/role': handleRole,
 };
 
 /**
@@ -196,6 +232,8 @@ const ADMIN_COMMANDS = new Set([
   '/ws',
   '/invite',
   '/remove',
+  '/project',
+  '/role',
 ]);
 
 function isAdminCommand(cmd: string): boolean {
@@ -210,6 +248,14 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
   const args = parts.slice(1).join(' ');
   const h = handlers[cmd];
   if (!h) return false;
+  if (
+    ctx.projectResolution &&
+    !ctx.projectResolution.ok &&
+    cmd !== '/project'
+  ) {
+    await reply(ctx, ctx.projectResolution.userVisible);
+    return true;
+  }
   if (
     isAdminCommand(cmd) &&
     !canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok
@@ -250,6 +296,9 @@ export async function runCommandHandler(
     // Card actions can't reply naturally (the `msg` is synthesized); the
     // click is silently denied. The button only renders for users who got
     // the original admin card in the first place, so this is an edge case.
+    return true;
+  }
+  if (ctx.projectResolution && !ctx.projectResolution.ok && name !== 'project') {
     return true;
   }
   try {
@@ -301,6 +350,12 @@ function isMessageAuditReject(err: unknown): boolean {
   return /not pass the audit/i.test(message);
 }
 
+/** 将命令执行异常转换为可展示给用户的短错误文本。 */
+function commandFailureMessage(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.slice(0, 500);
+}
+
 function expandTilde(p: string): string {
   if (p === '~') return homedir();
   if (p.startsWith('~/')) return `${homedir()}${p.slice(1)}`;
@@ -320,6 +375,12 @@ async function handleNew(args: string, ctx: CommandContext): Promise<void> {
     return handleNewChat(rawName, ctx);
   }
 
+  const wasRunning = clearCurrentSession(ctx);
+  await reply(ctx, wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。');
+}
+
+/** 中断当前运行、归档旧会话并标记下一次 Codex thread 为 clear。 */
+function clearCurrentSession(ctx: CommandContext): boolean {
   const wasRunning = ctx.activeRuns.interrupt(ctx.scope);
   if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
     ctx.sessionCatalog.archiveActive({
@@ -327,8 +388,209 @@ async function handleNew(args: string, ctx: CommandContext): Promise<void> {
       now: Date.now(),
     });
   }
-  ctx.sessions.clear(ctx.scope);
-  await reply(ctx, wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。');
+  if (ctx.controls.profileConfig.agentKind === 'codex') {
+    ctx.sessions.markThreadClear(ctx.scope);
+  } else {
+    ctx.sessions.clear(ctx.scope);
+  }
+  return wasRunning;
+}
+
+/** 将当前 scope 切换到一个新的原生会话，并保留权限与目录边界。 */
+async function handleClear(_args: string, ctx: CommandContext): Promise<void> {
+  const wasRunning = clearCurrentSession(ctx);
+  await reply(ctx, wasRunning ? '已中断当前任务并清空会话。' : '已清空当前会话。');
+}
+
+/**
+ * 查询或更新 Codex 原生模型和推理强度。
+ * 无参数展示当前设置和可用选项；带参数时只允许使用 app-server 返回的
+ * 模型及其推理强度，并将设置写入当前 thread，避免保存无效配置。
+ *
+ * @param args `/model` 后面的模型和推理强度参数。
+ * @param ctx 当前消息的命令上下文。
+ * @returns 完成回复或设置持久化后的异步 Promise。
+ */
+async function handleModel(args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.controls.profileConfig.agentKind !== 'codex') {
+    await reply(ctx, '当前 profile 使用 Claude，`/model` 请通过 `/config` 调整。');
+    return;
+  }
+
+  const cwd = effectiveWorkspaceCwd(ctx);
+  if (!cwd) {
+    await reply(ctx, '请先使用 `/cd <path>` 选择工作目录。');
+    return;
+  }
+
+  const client = await createNativeCommandClient(ctx, cwd);
+  if (!client) {
+    await reply(ctx, 'Codex 管理接口不可用，请检查 profile 的 Codex 配置。');
+    return;
+  }
+
+  let models: NativeModelSummary[];
+  try {
+    models = await client.listModels();
+  } catch (err) {
+    await reply(ctx, `❌ 查询 Codex 模型失败：${commandFailureMessage(err)}`);
+    return;
+  }
+  const requested = args.trim();
+  if (!requested) {
+    await showCodexModelCard(ctx, models);
+    return;
+  }
+
+  const threadId = currentCodexThread(ctx);
+  if (!threadId) {
+    await reply(ctx, '当前还没有 Codex thread，请先发送一条任务后再切换模型。');
+    return;
+  }
+
+  const tokens = requested.split(/\s+/).filter(Boolean);
+  const effortOnly = tokens[0]?.toLowerCase() === 'effort';
+  const rawModelToken = effortOnly ? undefined : tokens[0];
+  const modelToken = rawModelToken?.toLowerCase() === DEFAULT_MODEL ? DEFAULT_MODEL : rawModelToken;
+  const effortToken = tokens[1]?.toLowerCase();
+  if (tokens.length > 2 || (effortOnly && !effortToken)) {
+    await reply(ctx, '用法：`/model`；`/model <模型 ID> [推理强度]`；`/model effort <推理强度>`。');
+    return;
+  }
+
+  const selected = modelToken && modelToken !== DEFAULT_MODEL
+    ? models.find((model) => model.id === modelToken || model.model === modelToken)
+    : undefined;
+  if (modelToken && modelToken !== DEFAULT_MODEL && !selected) {
+    await reply(ctx, `未找到模型「${modelToken}」。请先使用 /model 查看 Codex 当前可用模型。`);
+    return;
+  }
+
+  const currentModel = getCodexThreadModel(ctx);
+  const effectiveModel = modelToken === DEFAULT_MODEL
+    ? DEFAULT_MODEL
+    : modelToken
+      ? selected?.model ?? selected?.id
+      : currentModel;
+  const modelForEffort = selected ?? models.find((model) => {
+    const identifier = effectiveModel && effectiveModel !== DEFAULT_MODEL ? effectiveModel : undefined;
+    return identifier ? model.id === identifier || model.model === identifier : model.isDefault;
+  });
+  const selectedEffort = effortToken;
+  const selectedEffortOption = selectedEffort && selectedEffort !== 'default'
+    ? modelForEffort?.supportedReasoningEfforts?.find(
+        (effort) => effort.reasoningEffort.toLowerCase() === selectedEffort,
+      )
+    : undefined;
+  if (selectedEffort && selectedEffort !== 'default') {
+    if (!selectedEffortOption) {
+      await reply(
+        ctx,
+        `模型「${modelForEffort?.id ?? '当前模型'}」不支持推理强度「${selectedEffort}」。` +
+          `可用强度：${formatReasoningEfforts(modelForEffort?.supportedReasoningEfforts)}。`,
+      );
+      return;
+    }
+  }
+
+  const selectedModel = modelToken === DEFAULT_MODEL ? undefined : selected?.model ?? selected?.id;
+  const selectedReasoningEffort = selectedEffort === 'default'
+    ? null
+    : selectedEffortOption?.reasoningEffort;
+  const settings: NativeThreadSettingsUpdate = {};
+  if (modelToken !== undefined) settings.model = selectedModel ?? null;
+  if (effortToken !== undefined) settings.reasoningEffort = selectedReasoningEffort;
+  let settingsToPersist = settings;
+  let replacedMissingThread = false;
+  try {
+    await client.updateSettings(threadId, settings);
+  } catch (err) {
+    if (!isMissingCodexThreadError(err)) {
+      await reply(ctx, `❌ 更新 Codex 模型失败：${commandFailureMessage(err)}`);
+      return;
+    }
+    const replacementSettings = buildReplacementThreadSettings(currentModel, settings);
+    let replacementThreadId: string;
+    try {
+      replacementThreadId = await client.startThreadWithSettings('startup', replacementSettings);
+    } catch (replacementError) {
+      await reply(ctx, `❌ 更新 Codex 模型失败：${commandFailureMessage(replacementError)}`);
+      return;
+    }
+    replaceCurrentCodexThread(ctx, replacementThreadId);
+    settingsToPersist = replacementSettings;
+    replacedMissingThread = true;
+  }
+  persistCodexThreadSettings(ctx, settingsToPersist);
+
+  const modelLabel = selected?.displayName ?? selected?.id ?? selectedModel ?? effectiveModel ?? DEFAULT_MODEL;
+  const effortLabel =
+    selectedEffort === 'default'
+      ? modelForEffort?.defaultReasoningEffort ?? '模型默认'
+      : selectedReasoningEffort ??
+        getCodexThreadReasoningEffort(ctx) ??
+        modelForEffort?.defaultReasoningEffort ??
+        '模型默认';
+  const result = replacedMissingThread
+    ? `✓ 原 Codex thread 已失效，已创建新的 thread 并更新设置：模型「${modelLabel}」，推理强度「${effortLabel}」。历史上下文无法恢复。`
+    : `✓ 当前 thread 设置已更新：模型「${modelLabel}」，推理强度「${effortLabel}」。`;
+  if (ctx.fromCardAction) {
+    await showCodexModelCard(ctx, models, result);
+    return;
+  }
+  await reply(ctx, result);
+}
+
+/** 查询、设置或清除当前 Codex thread 的原生 goal。 */
+async function handleGoal(args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.controls.profileConfig.agentKind !== 'codex') {
+    await reply(ctx, '`/goal` 是 Codex 原生命令，当前 profile 不支持。');
+    return;
+  }
+  const cwd = effectiveWorkspaceCwd(ctx);
+  const threadId = currentCodexThread(ctx);
+  if (!cwd || !threadId) {
+    await reply(ctx, '当前还没有 Codex thread，请先发送一条任务后再使用 `/goal`。');
+    return;
+  }
+  const client = await createNativeCommandClient(ctx, cwd);
+  if (!client) {
+    await reply(ctx, 'Codex 管理接口不可用，请检查 profile 的 Codex 配置。');
+    return;
+  }
+
+  const requested = args.trim();
+  if (!requested) {
+    let goal: NativeGoalSummary | undefined;
+    try {
+      goal = await client.getGoal(threadId);
+    } catch (err) {
+      await reply(ctx, `❌ 查询 Codex goal 失败：${commandFailureMessage(err)}`);
+      return;
+    }
+    await reply(ctx, goal ? formatCodexGoal(goal.objective, goal.status) : '当前 thread 没有设置 goal。');
+    return;
+  }
+  if (requested.toLowerCase() === 'clear') {
+    let cleared: boolean;
+    try {
+      cleared = await client.clearGoal(threadId);
+    } catch (err) {
+      await reply(ctx, `❌ 清除 Codex goal 失败：${commandFailureMessage(err)}`);
+      return;
+    }
+    await reply(ctx, cleared ? '✓ 已清除当前 thread 的 goal。' : '当前 thread 没有可清除的 goal。');
+    return;
+  }
+
+  let goal: NativeGoalSummary | undefined;
+  try {
+    goal = await client.setGoal(threadId, requested);
+  } catch (err) {
+    await reply(ctx, `❌ 设置 Codex goal 失败：${commandFailureMessage(err)}`);
+    return;
+  }
+  await reply(ctx, goal ? `✓ 已设置当前 thread 的 goal：\n${formatCodexGoal(goal.objective, goal.status)}` : '✓ goal 已提交。');
 }
 
 async function handleNewChat(rawName: string, ctx: CommandContext): Promise<void> {
@@ -371,6 +633,10 @@ async function handleNewChat(rawName: string, ctx: CommandContext): Promise<void
 }
 
 async function handleCd(args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.projectRoute) {
+    await reply(ctx, '当前聊天已绑定项目，不能使用 `/cd` 修改项目目录；请使用 `/project bind <名称>`。');
+    return;
+  }
   const input = args.trim();
   if (!input) {
     await reply(ctx, '用法：`/cd <绝对路径>` 或 `/cd ~/xxx`');
@@ -388,11 +654,19 @@ async function handleCd(args: string, ctx: CommandContext): Promise<void> {
   }
   ctx.activeRuns.interrupt(ctx.scope);
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
-  ctx.sessions.clear(ctx.scope);
+  if (ctx.controls.profileConfig.agentKind === 'codex') {
+    ctx.sessions.markThreadClear(ctx.scope);
+  } else {
+    ctx.sessions.clear(ctx.scope);
+  }
   await reply(ctx, `✓ 已切换 cwd 到 \`${workspace.cwdRealpath}\`\n（session 已重置）`);
 }
 
 async function handleWs(args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.projectRoute) {
+    await reply(ctx, '当前聊天已绑定项目，不能使用 `/ws` 修改项目目录；请使用 `/project bind <名称>`。');
+    return;
+  }
   const parts = args.trim().split(/\s+/);
   const sub = parts[0] ?? '';
   const name = parts.slice(1).join(' ').trim();
@@ -453,7 +727,11 @@ async function handleWsUse(name: string, ctx: CommandContext): Promise<void> {
   }
   ctx.activeRuns.interrupt(ctx.scope);
   ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
-  ctx.sessions.clear(ctx.scope);
+  if (ctx.controls.profileConfig.agentKind === 'codex') {
+    ctx.sessions.markThreadClear(ctx.scope);
+  } else {
+    ctx.sessions.clear(ctx.scope);
+  }
   await reply(ctx, `✓ 已切换到 \`${name}\` (${workspace.cwdRealpath})\n（session 已重置）`);
 }
 
@@ -472,6 +750,233 @@ async function handleWsRemove(name: string, ctx: CommandContext): Promise<void> 
 async function handleDoc(args: string, ctx: CommandContext): Promise<void> {
   void args;
   await reply(ctx, '云文档评论现在不需要绑定工作区；在支持的文档评论里 @bot 即可触发回复。');
+}
+
+/** 处理项目注册、群聊绑定和项目状态命令。 */
+async function handleProject(args: string, ctx: CommandContext): Promise<void> {
+  if (!ctx.projectStore) {
+    await reply(ctx, '项目管理未启用，请重启桥接器加载项目注册表。');
+    return;
+  }
+  const parts = args.trim().split(/\s+/).filter(Boolean);
+  const sub = (parts.shift() ?? 'list').toLowerCase();
+  try {
+    switch (sub) {
+      case 'list':
+        await reply(ctx, formatProjectList(ctx.projectStore));
+        return;
+      case 'add':
+        await handleProjectAdd(parts, ctx);
+        return;
+      case 'open':
+        await handleProjectOpen(parts, ctx);
+        return;
+      case 'bind':
+        await handleProjectBind(parts, ctx);
+        return;
+      case 'status':
+        await handleProjectStatus(ctx);
+        return;
+      case 'enable':
+      case 'disable':
+        await handleProjectEnabled(sub === 'enable', parts, ctx);
+        return;
+      case 'write':
+        await handleProjectWrite(parts, ctx);
+        return;
+      case 'unbind':
+        if (ctx.projectStore.unbindScope(ctx.scope)) {
+          await reply(ctx, '✓ 已解除当前聊天的项目绑定。');
+        } else {
+          await reply(ctx, '当前聊天没有项目绑定。');
+        }
+        return;
+      default:
+        await reply(
+          ctx,
+          '用法：`/project list`、`/project add <名称> <绝对路径>`、`/project open <名称> [绝对路径]`、`/project bind <名称>`、`/project status`、`/project enable|disable <名称>`、`/project write <名称> on|off`、`/project unbind`',
+        );
+    }
+  } catch (err) {
+    if (err instanceof ProjectStoreError) {
+      await reply(ctx, `❌ ${err.message}`);
+      return;
+    }
+    throw err;
+  }
+}
+
+/** 创建一个项目群聊并把新群绑定到已登记或刚登记的项目。 */
+async function handleProjectOpen(parts: string[], ctx: CommandContext): Promise<void> {
+  const identifier = parts.shift()?.trim() ?? '';
+  if (!identifier) {
+    await reply(ctx, '用法：`/project open <项目名称> [绝对路径]`');
+    return;
+  }
+  const requestedPath = parts.join(' ').trim();
+  const project = requestedPath
+    ? await ctx.projectStore!.addProject(identifier, expandTilde(requestedPath), {
+        allowOutsideRoots: true,
+      })
+    : ctx.projectStore!.findProject(identifier);
+  if (!project) throw new ProjectStoreError('project-not-found', `未找到已登记项目：${identifier}`);
+  if (!project.enabled) {
+    throw new ProjectStoreError('project-disabled', `项目已停用：${project.name}`);
+  }
+  const created = await createBoundChat({
+    channel: ctx.channel,
+    name: requestedPath ? project.name : `Agent · ${project.name}`,
+    inviteOpenId: ctx.msg.senderId,
+  });
+  let accessPersisted = true;
+  try {
+    await saveAccessConfig(ctx, (current) => {
+      if (current.allowedChats.includes(created.chatId)) return current;
+      return {
+        ...current,
+        allowedChats: [...current.allowedChats, created.chatId],
+      };
+    });
+  } catch (err) {
+    accessPersisted = false;
+    log.warn('project', 'open-chat-access-persist-failed', {
+      chatId: created.chatId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+  }
+  ctx.projectStore!.bindScope(created.chatId, project.id, 'implementer');
+  await reply(
+    ctx,
+    `✓ 已创建并绑定项目群「${created.name}」。\n项目：${project.name}\n目录：\`${project.cwdRealpath}\`\n${
+      accessPersisted
+        ? '已加入群聊响应白名单。'
+        : '⚠️ 群聊白名单写入失败，请在新群执行 `/invite group` 后再使用。'
+    }\n请进入新群发送任务。`,
+  );
+  await ctx.channel.send(created.chatId, {
+    markdown: `🎯 当前群已绑定项目 **${project.name}**\n目录：\`${project.cwdRealpath}\`\n默认角色：\`implementer\`\n${
+      accessPersisted ? '群聊已加入响应白名单。' : '请管理员先执行 `/invite group`。'
+    }\n发送任务即可开始。`,
+  });
+}
+
+/** 注册一个管理员指定的本地项目路径。 */
+async function handleProjectAdd(parts: string[], ctx: CommandContext): Promise<void> {
+  if (parts.length < 2) {
+    await reply(ctx, '用法：`/project add <名称> <绝对路径>`');
+    return;
+  }
+  const name = parts.shift()!;
+  const requestedPath = parts.join(' ');
+  const project = await ctx.projectStore!.addProject(name, expandTilde(requestedPath));
+  await reply(ctx, `✓ 已登记项目「${project.name}」：\`${project.cwdRealpath}\``);
+}
+
+/** 将项目注册表转换为简洁的管理员列表。 */
+function formatProjectList(projectStore: ProjectStore): string {
+  const projects = projectStore.listProjects();
+  if (projects.length === 0) return '当前没有已登记项目。\n使用 `/project add <名称> <绝对路径>` 添加。';
+  return [
+    '已登记项目：',
+    ...projects.map(
+      (project) =>
+        `- **${project.name}** · ${project.enabled ? '启用' : '停用'} · ${project.implementerWrite ? '可写' : '只读'} · \`${project.cwdRealpath}\``,
+    ),
+  ].join('\n');
+}
+
+/** 将当前群聊或话题 scope 绑定到指定项目。 */
+async function handleProjectBind(parts: string[], ctx: CommandContext): Promise<void> {
+  const identifier = parts.join(' ').trim();
+  if (!identifier) {
+    await reply(ctx, '用法：`/project bind <项目名称>`');
+    return;
+  }
+  if (ctx.chatMode === 'p2p') {
+    await reply(ctx, '项目绑定应在项目群聊中执行；私聊可使用 `/project list` 查看项目。');
+    return;
+  }
+  const route = ctx.projectStore!.bindScope(ctx.scope, identifier);
+  await reply(
+    ctx,
+    `✓ 当前聊天已绑定项目「${route.project.name}」。\n目录：\`${route.project.cwdRealpath}\`\n角色：\`${route.role}\``,
+  );
+}
+
+/** 展示当前聊天绑定的项目、目录、角色和 thread 状态。 */
+async function handleProjectStatus(ctx: CommandContext): Promise<void> {
+  const resolution = await ctx.projectStore!.resolveScope(ctx.scope);
+  if (!resolution.ok) {
+    await reply(ctx, resolution.userVisible);
+    return;
+  }
+  if (!resolution.route) {
+    await reply(ctx, '当前聊天未绑定项目。');
+    return;
+  }
+  const { project, role, threadId, threadModel } = resolution.route;
+  await reply(
+    ctx,
+    `项目：**${project.name}**\n目录：\`${project.cwdRealpath}\`\n状态：${project.enabled ? '启用' : '停用'}\n角色：\`${role}\`\n写入：${project.implementerWrite ? 'implementer 可写' : '只读'}\nthread：${threadId ? `\`${threadId}\`` : '未建立'}\n模型覆盖：${threadModel === undefined ? '未设置' : threadModel ?? '默认'}`,
+  );
+}
+
+/** 启用或停用一个已登记项目。 */
+async function handleProjectEnabled(
+  enabled: boolean,
+  parts: string[],
+  ctx: CommandContext,
+): Promise<void> {
+  const identifier = parts.join(' ').trim();
+  if (!identifier) {
+    await reply(ctx, `用法：\`/project ${enabled ? 'enable' : 'disable'} <名称>\``);
+    return;
+  }
+  const project = ctx.projectStore!.setEnabled(identifier, enabled);
+  await reply(ctx, `✓ 项目「${project.name}」已${enabled ? '启用' : '停用'}。`);
+}
+
+/** 切换指定项目 implementer 的写权限，并保留 planner/reviewer 的只读边界。 */
+async function handleProjectWrite(parts: string[], ctx: CommandContext): Promise<void> {
+  if (parts.length < 2) {
+    await reply(ctx, '用法：`/project write <名称> on|off`');
+    return;
+  }
+  const requested = parts.at(-1)?.toLowerCase();
+  if (requested !== 'on' && requested !== 'off') {
+    await reply(ctx, '用法：`/project write <名称> on|off`');
+    return;
+  }
+  const identifier = parts.slice(0, -1).join(' ').trim();
+  if (!identifier) {
+    await reply(ctx, '用法：`/project write <名称> on|off`');
+    return;
+  }
+  const project = ctx.projectStore!.setImplementerWrite(identifier, requested === 'on');
+  await reply(
+    ctx,
+    `✓ 项目「${project.name}」的 implementer 写权限已${project.implementerWrite ? '开启' : '关闭'}。planner 和 reviewer 仍为只读。`,
+  );
+}
+
+/** 在已绑定项目的聊天中切换 planner、implementer 或 reviewer 角色。 */
+async function handleRole(args: string, ctx: CommandContext): Promise<void> {
+  if (!ctx.projectStore) {
+    await reply(ctx, '项目管理未启用，请重启桥接器加载项目注册表。');
+    return;
+  }
+  const role = args.trim().toLowerCase();
+  if (!isProjectRole(role)) {
+    await reply(ctx, '用法：`/role planner`、`/role implementer` 或 `/role reviewer`');
+    return;
+  }
+  const route = ctx.projectStore.setRole(ctx.scope, role as ProjectRole);
+  if (!route) {
+    await reply(ctx, '当前聊天尚未绑定项目，请先执行 `/project bind <名称>`。');
+    return;
+  }
+  ctx.activeRuns.interrupt(ctx.scope);
+  await reply(ctx, `✓ 当前项目角色已切换为 \`${route.role}\`，后续消息使用独立 Codex thread。`);
 }
 
 const WORKSPACE_NAME_SEPARATOR = '\u001f';
@@ -541,7 +1046,7 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
     return;
   }
 
-  if (ctx.chatMode !== 'p2p') {
+  if (ctx.chatMode !== 'p2p' && !ctx.projectRoute) {
     await reply(ctx, '群聊中不展示历史会话详情。请私聊 bot 使用 `/resume` 查看和选择历史会话。');
     return;
   }
@@ -552,7 +1057,20 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
       ctx.sessionCatalog && identity
         ? ctx.sessionCatalog.activeFor(identity)
         : undefined;
-    const history = identity ? await listCodexResumeHistory(ctx, cwd, limit) : [];
+    const projectThreadId =
+      ctx.projectRoute && ctx.projectStore
+        ? ctx.projectStore.roleThread(ctx.projectRoute.project.id, ctx.projectRoute.role)?.threadId
+        : undefined;
+    const history =
+      identity && !ctx.projectRoute ? await listCodexResumeHistory(ctx, cwd, limit) : [];
+    if (ctx.projectRoute && identity && projectThreadId) {
+      const nonce = issueResumeCandidate(identity, { threadId: projectThreadId });
+      await reply(
+        ctx,
+        `当前 \`${ctx.projectRoute.role}\` 角色 thread 可恢复。\n使用 \`/resume use ${nonce}\` 恢复（10 分钟内有效）。`,
+      );
+      return;
+    }
     if (history.length > 0 && identity) {
       const entries = history.map((thread) => {
         const nonce = issueResumeCandidate(identity, { threadId: thread.threadId });
@@ -605,6 +1123,13 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
     if (resolved) {
       ctx.activeRuns.interrupt(ctx.scope);
       if (ctx.sessionCatalogIdentity.agentId === 'codex') {
+        if (ctx.projectRoute && ctx.projectStore && resolved.threadId) {
+          ctx.projectStore.setRoleThread(
+            ctx.projectRoute.project.id,
+            ctx.projectRoute.role,
+            resolved.threadId,
+          );
+        }
         ctx.sessionCatalog.upsertActive({
           scopeId: ctx.sessionCatalogIdentity.scopeId,
           agentId: 'codex',
@@ -741,11 +1266,234 @@ async function listCodexResumeHistory(
 }
 
 function effectiveWorkspaceCwd(ctx: CommandContext): string | undefined {
-  return ctx.workspaces.cwdFor(ctx.scope) ?? ctx.controls.profileConfig.workspaces.default;
+  return (
+    ctx.projectRoute?.project.cwdRealpath ??
+    ctx.workspaces.cwdFor(ctx.scope) ??
+    ctx.controls.profileConfig.workspaces.default
+  );
 }
 
 function selectedResumeCwd(ctx: CommandContext): string | undefined {
   return effectiveWorkspaceCwd(ctx);
+}
+
+/** 创建当前 profile 专用的 Codex 原生管理客户端。 */
+async function createNativeCommandClient(
+  ctx: CommandContext,
+  cwd: string,
+): Promise<NativeCommandClient | undefined> {
+  return (await ctx.agent.createNativeCommandClient?.({
+    cwd,
+    sandbox: commandSandbox(ctx),
+  })) ?? undefined;
+}
+
+/** 根据项目角色选择管理 thread 的沙箱级别，避免 `/clear` 越权创建可写 thread。 */
+function commandSandbox(ctx: CommandContext): SandboxMode {
+  if (
+    ctx.projectRoute?.role === 'planner' ||
+    ctx.projectRoute?.role === 'reviewer' ||
+    (ctx.projectRoute?.role === 'implementer' &&
+      ctx.projectRoute.project.implementerWrite === false)
+  ) {
+    return 'read-only';
+  }
+  return ctx.controls.profileConfig.sandbox.defaultMode;
+}
+
+/** 读取当前 scope 正在使用的 Codex thread ID。 */
+function currentCodexThread(ctx: CommandContext): string | undefined {
+  if (ctx.projectRoute && ctx.projectStore) {
+    return ctx.projectStore.roleThread(ctx.projectRoute.project.id, ctx.projectRoute.role)?.threadId;
+  }
+  if (!ctx.sessionCatalog || !ctx.sessionCatalogIdentity) return undefined;
+  return ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)?.threadId;
+}
+
+/**
+ * 读取当前 scope 保存的 Codex 模型覆盖。
+ *
+ * @param ctx 当前消息的命令上下文。
+ * @returns 当前模型覆盖；明确跟随默认时返回 `default`。
+ */
+function getCodexThreadModel(ctx: CommandContext): string | undefined {
+  const model =
+    ctx.projectRoute && ctx.projectStore
+      ? ctx.projectStore.roleThread(ctx.projectRoute.project.id, ctx.projectRoute.role)?.model
+      : ctx.sessionCatalog && ctx.sessionCatalogIdentity
+        ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)?.threadModel
+        : undefined;
+  return model === null ? DEFAULT_MODEL : model;
+}
+
+/**
+ * 读取当前 scope 保存的 Codex 推理强度覆盖。
+ *
+ * @param ctx 当前消息的命令上下文。
+ * @returns 当前推理强度覆盖；明确跟随模型默认时返回 undefined。
+ */
+function getCodexThreadReasoningEffort(ctx: CommandContext): string | undefined {
+  const effort =
+    ctx.projectRoute && ctx.projectStore
+      ? ctx.projectStore.roleThread(ctx.projectRoute.project.id, ctx.projectRoute.role)?.reasoningEffort
+      : ctx.sessionCatalog && ctx.sessionCatalogIdentity
+        ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)?.threadReasoningEffort
+        : undefined;
+  return effort === null ? undefined : effort;
+}
+
+/**
+ * 构造替换失效 thread 时需要写入新 thread 的完整设置。
+ *
+ * @param currentModel 当前目录中保存的模型覆盖。
+ * @param requestedSettings 本次 `/model` 命令请求的设置。
+ * @returns 创建新 thread 时应使用的模型和推理强度设置。
+ */
+function buildReplacementThreadSettings(
+  currentModel: string | undefined,
+  requestedSettings: NativeThreadSettingsUpdate,
+): NativeThreadSettingsUpdate {
+  return {
+    ...(currentModel === DEFAULT_MODEL ? { model: null } : {}),
+    ...(currentModel && currentModel !== DEFAULT_MODEL ? { model: currentModel } : {}),
+    ...requestedSettings,
+  };
+}
+
+/**
+ * 用新建的 Codex thread 替换当前 scope 保存的不可恢复 thread。
+ *
+ * @param ctx 当前消息的命令上下文。
+ * @param threadId 已创建并可继续使用的新 Codex thread ID。
+ * @returns 无返回值；状态写入由各存储实现异步排队。
+ */
+function replaceCurrentCodexThread(ctx: CommandContext, threadId: string): void {
+  if (ctx.projectRoute && ctx.projectStore) {
+    ctx.projectStore.setRoleThread(
+      ctx.projectRoute.project.id,
+      ctx.projectRoute.role,
+      threadId,
+    );
+  }
+  if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
+    ctx.sessionCatalog.archiveActive(ctx.sessionCatalogIdentity);
+    ctx.sessionCatalog.upsertActive({
+      scopeId: ctx.sessionCatalogIdentity.scopeId,
+      agentId: 'codex',
+      cwdRealpath: ctx.sessionCatalogIdentity.cwdRealpath,
+      policyFingerprint: ctx.sessionCatalogIdentity.policyFingerprint,
+      threadId,
+    });
+  }
+}
+
+/**
+ * 持久化当前 scope 的 Codex 模型和推理强度覆盖。
+ *
+ * @param ctx 当前消息的命令上下文。
+ * @param settings 需要更新的模型和推理强度字段。
+ * @returns 无返回值；具体存储会异步排队写盘。
+ */
+function persistCodexThreadSettings(
+  ctx: CommandContext,
+  settings: { model?: string | null; reasoningEffort?: string | null },
+): void {
+  if (ctx.projectRoute && ctx.projectStore) {
+    if (Object.prototype.hasOwnProperty.call(settings, 'model')) {
+      ctx.projectStore.setRoleModel(
+        ctx.projectRoute.project.id,
+        ctx.projectRoute.role,
+        settings.model ?? null,
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(settings, 'reasoningEffort')) {
+      ctx.projectStore.setRoleReasoningEffort(
+        ctx.projectRoute.project.id,
+        ctx.projectRoute.role,
+        settings.reasoningEffort ?? null,
+      );
+    }
+  }
+  if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
+    if (Object.prototype.hasOwnProperty.call(settings, 'model')) {
+      ctx.sessionCatalog.setThreadModel(ctx.sessionCatalogIdentity, settings.model ?? null);
+    }
+    if (Object.prototype.hasOwnProperty.call(settings, 'reasoningEffort')) {
+      ctx.sessionCatalog.setThreadReasoningEffort(
+        ctx.sessionCatalogIdentity,
+        settings.reasoningEffort ?? null,
+      );
+    }
+  }
+}
+
+/**
+ * 将 Codex 推理强度选项格式化为适合飞书消息的文本。
+ *
+ * @param options Codex 返回的推理强度选项。
+ * @returns 适合展示的强度列表文本。
+ */
+function formatReasoningEfforts(options: NativeReasoningEffortOption[] | undefined): string {
+  if (!options?.length) return '未返回可用强度';
+  return options.map((option) => `\`${option.reasoningEffort}\``).join('、');
+}
+
+/**
+ * 发送新的 Codex 模型卡片，或在卡片操作后原地刷新当前卡片。
+ *
+ * @param ctx 当前消息的命令上下文。
+ * @param models Codex 返回的模型列表。
+ * @param notice 卡片顶部展示的可选结果或提示文案。
+ * @returns 卡片已发送或更新后的异步 Promise。
+ */
+async function showCodexModelCard(
+  ctx: CommandContext,
+  models: NativeModelSummary[],
+  notice?: string,
+): Promise<void> {
+  const savedModel = getCodexThreadModel(ctx);
+  const selectedModel =
+    savedModel ??
+    normalizeModelSelection('codex', ctx.controls.profileConfig.preferences.model);
+  const currentNativeModel = models.find((model) =>
+    selectedModel === DEFAULT_MODEL
+      ? model.isDefault
+      : model.id === selectedModel || model.model === selectedModel,
+  );
+  const currentModel = currentNativeModel?.id ?? selectedModel;
+  const currentReasoningEffort =
+    getCodexThreadReasoningEffort(ctx) ??
+    currentNativeModel?.defaultReasoningEffort ??
+    '模型默认';
+  const card = codexModelCard({
+    models,
+    currentModel,
+    currentReasoningEffort,
+    canSwitch: Boolean(currentCodexThread(ctx)),
+    ...(notice ? { notice } : {}),
+  });
+
+  if (ctx.fromCardAction) {
+    try {
+      await updateManagedCard(ctx.channel, ctx.msg.messageId, card);
+      return;
+    } catch (err) {
+      log.warn('command', 'model-card-update-fallback', { err: String(err) });
+    }
+  }
+
+  try {
+    await sendManagedCard(ctx.channel, ctx.msg.chatId, card, commandReplyOptions(ctx));
+  } catch (err) {
+    log.fail('command', err, { step: 'model-card-send' });
+    reportMetric('command_fail', 1, { step: 'model-card-send' });
+    await reply(ctx, notice ?? '模型卡片发送失败，请稍后重试。');
+  }
+}
+
+/** 将 Codex goal 格式化为适合飞书消息的文本。 */
+function formatCodexGoal(objective: string, status: string): string {
+  return `目标：${objective}\n状态：\`${status}\``;
 }
 
 function runtimeAccessStatus(
@@ -1321,7 +2069,9 @@ function formatDoctorEchoStatus(echoText: string, state: RunState): string {
 }
 
 async function handleHelp(_args: string, ctx: CommandContext): Promise<void> {
-  const card = helpCard(ctx.agent.displayName);
+  const card = helpCard(ctx.agent.displayName, {
+    codex: ctx.controls.profileConfig.agentKind === 'codex',
+  });
   await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
 }
 
@@ -1737,6 +2487,11 @@ async function showConfigForm(ctx: CommandContext): Promise<void> {
     showToolCalls: getShowToolCalls(ctx.controls.cfg),
     cotMessages: getCotMessages(ctx.controls.cfg),
     maxConcurrentRuns: getMaxConcurrentRuns(ctx.controls.cfg),
+    maxPendingMessages: getMaxPendingMessages(ctx.controls.cfg),
+    maxMessageChars: getMaxMessageChars(ctx.controls.cfg),
+    maxPromptChars: getMaxPromptChars(ctx.controls.cfg),
+    maxOutputChars: getMaxOutputChars(ctx.controls.cfg),
+    outputThrottleMs: getOutputThrottleMs(ctx.controls.cfg),
     runIdleTimeoutMinutes: ms ? Math.round(ms / 60_000) : 0,
     requireMentionInGroup: getRequireMentionInGroup(ctx.controls.cfg),
     larkCliIdentity: ctx.controls.profileConfig.larkCli.identityPreset,
@@ -1813,6 +2568,36 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
     Number.isFinite(parsedMaxCC) && parsedMaxCC >= 1
       ? Math.min(50, Math.floor(parsedMaxCC))
       : getMaxConcurrentRuns(ctx.controls.cfg);
+  const maxPendingMessages = parseBoundedIntegerPreference(
+    fv.max_pending_messages,
+    getMaxPendingMessages(ctx.controls.cfg),
+    1,
+    500,
+  );
+  const maxMessageChars = parseBoundedIntegerPreference(
+    fv.max_message_chars,
+    getMaxMessageChars(ctx.controls.cfg),
+    256,
+    200_000,
+  );
+  const maxPromptChars = parseBoundedIntegerPreference(
+    fv.max_prompt_chars,
+    getMaxPromptChars(ctx.controls.cfg),
+    1_024,
+    1_000_000,
+  );
+  const maxOutputChars = parseBoundedIntegerPreference(
+    fv.max_output_chars,
+    getMaxOutputChars(ctx.controls.cfg),
+    1_024,
+    2_000_000,
+  );
+  const outputThrottleMs = parseBoundedIntegerPreference(
+    fv.output_throttle_ms,
+    getOutputThrottleMs(ctx.controls.cfg),
+    50,
+    5_000,
+  );
   // Parse run_idle_timeout_minutes. 0 disables; otherwise clamp 1-120.
   // Empty string keeps current value.
   const rawIdle = String(fv.run_idle_timeout_minutes ?? '').trim();
@@ -1885,6 +2670,11 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       showToolCalls,
       cotMessages,
       maxConcurrentRuns,
+      maxPendingMessages,
+      maxMessageChars,
+      maxPromptChars,
+      maxOutputChars,
+      outputThrottleMs,
       runIdleTimeoutMinutes,
       requireMentionInGroup,
     };
@@ -1931,6 +2721,11 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       showToolCalls,
       cotMessages,
       maxConcurrentRuns,
+      maxPendingMessages,
+      maxMessageChars,
+      maxPromptChars,
+      maxOutputChars,
+      outputThrottleMs,
       runIdleTimeoutMinutes,
       requireMentionInGroup,
       larkCliIdentity,
@@ -1947,10 +2742,15 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
         mode,
         model: modelSelection,
         messageReply,
-        showToolCalls,
-        cotMessages,
-        maxConcurrentRuns,
-        runIdleTimeoutMinutes,
+         showToolCalls,
+         cotMessages,
+         maxConcurrentRuns,
+         maxPendingMessages,
+         maxMessageChars,
+         maxPromptChars,
+         maxOutputChars,
+         outputThrottleMs,
+         runIdleTimeoutMinutes,
         requireMentionInGroup,
         larkCliIdentity,
         allowedUsers: access.allowedUsers,
@@ -1967,6 +2767,20 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       await promptGroupMsgScopeIfMissing(ctx);
     }
   })();
+}
+
+/** 解析配置表单中的整数并限制到安全范围；空值或非法值保留当前值。 */
+function parseBoundedIntegerPreference(
+  value: unknown,
+  current: number,
+  minimum: number,
+  maximum: number,
+): number {
+  const raw = String(value ?? '').trim();
+  if (!raw) return current;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return current;
+  return Math.min(maximum, Math.max(minimum, Math.floor(parsed)));
 }
 
 /**
