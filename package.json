@@ -1,6 +1,6 @@
 {
   "name": "lark-channel-bridge",
-  "version": "0.6.4",
+  "version": "0.7.1",
   "description": "Bridge Feishu/Lark messenger with local CLI coding agents",
   "type": "module",
   "main": "desktop-tray/main.cjs",
@@ -59,7 +59,7 @@
   },
   "dependencies": {
     "@clack/prompts": "^1.4.0",
-    "@larksuite/channel": "^0.4.1",
+    "@larksuite/channel": "^0.6.0",
     "commander": "^12.1.0",
     "cross-spawn": "^7.0.6",
     "graceful-fs": "^4.2.11",
