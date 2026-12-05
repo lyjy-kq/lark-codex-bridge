@@ -154,6 +154,11 @@ function registerIpcHandlers() {
     if (mainWindow) mainWindow.hide();
   });
   ipcMain.handle('state:get', () => getState());
+  ipcMain.handle('autostart:set', (_event, enabled) => {
+    const next = setAutoLaunch(Boolean(enabled));
+    updateState();
+    return next;
+  });
 }
 
 /**
@@ -178,6 +183,51 @@ function toggleWindow() {
 }
 
 /**
+ * 获取注册开机自启使用的可执行文件路径。
+ *
+ * portable 单文件运行时实际进程解压在临时目录，注册该临时路径重启后会失效，
+ * 因此优先使用 electron-builder 注入的 PORTABLE_EXECUTABLE_FILE（用户双击的真实 exe）。
+ *
+ * @returns {string} 注册开机自启使用的可执行文件绝对路径。
+ */
+function getAutoLaunchExecutable() {
+  return process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+}
+
+/**
+ * 读取当前开机自启状态。
+ *
+ * 开发模式下注册 Electron 可执行文件并附带 main.cjs 参数，保证开发调试可用。
+ *
+ * @returns {boolean} true 表示已注册开机自启。
+ */
+function getAutoLaunch() {
+  const settings = app.getLoginItemSettings({
+    path: getAutoLaunchExecutable(),
+    args: app.isPackaged ? [] : [path.join(__dirname, 'main.cjs')],
+  });
+  return settings.openAtLogin;
+}
+
+/**
+ * 设置或取消开机自启。
+ *
+ * @param {boolean} enabled true 表示注册开机自启，false 表示取消。
+ * @returns {boolean} 设置生效后的开机自启状态。
+ */
+function setAutoLaunch(enabled) {
+  const options = {
+    openAtLogin: enabled,
+    path: getAutoLaunchExecutable(),
+  };
+  if (!app.isPackaged) {
+    options.args = [path.join(__dirname, 'main.cjs')];
+  }
+  app.setLoginItemSettings(options);
+  return getAutoLaunch();
+}
+
+/**
  * 获取当前 bridge 运行状态快照。
  *
  * @returns {object} 包含运行状态、控制台地址、日志目录和版本号。
@@ -188,6 +238,7 @@ function getState() {
     consoleUrl,
     logsDir,
     version: app.getVersion(),
+    autostart: getAutoLaunch(),
   };
 }
 
@@ -744,6 +795,15 @@ function updateTrayMenu() {
     {
       label: '初始化 / 扫码（终端）',
       click: () => void openInitialization(),
+    },
+    {
+      label: '开机自启',
+      type: 'checkbox',
+      checked: getAutoLaunch(),
+      click: (item) => {
+        setAutoLaunch(item.checked);
+        updateState();
+      },
     },
     { type: 'separator' },
     {

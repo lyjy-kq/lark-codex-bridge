@@ -9,6 +9,7 @@ import {
   ExternalLink,
   FolderOpen,
   Play,
+  Power,
   Radio,
   Search,
   Square,
@@ -55,6 +56,7 @@ export function App() {
     consoleUrl: null,
     logsDir: '',
     version: '',
+    autostart: false,
   });
   /** 日志列表 DOM 引用，用于滚动到底部。 */
   const listRef = useRef<HTMLDivElement>(null);
@@ -109,6 +111,13 @@ export function App() {
   }
 
   /**
+   * 切换开机自启状态。
+   */
+  function toggleAutoLaunch() {
+    void window.trayApi.setAutoLaunch(!state.autostart);
+  }
+
+  /**
    * 处理日志区域滚动，用户向上查看时关闭自动滚动。
    */
   function handleLogScroll() {
@@ -123,6 +132,7 @@ export function App() {
       <TitleBar version={state.version} />
       <Toolbar
         running={state.running}
+        autostart={state.autostart}
         consoleUrl={state.consoleUrl}
         query={query}
         filter={filter}
@@ -131,6 +141,7 @@ export function App() {
         onFilterChange={setFilter}
         onToggleAutoScroll={() => setAutoScroll((value) => !value)}
         onToggleBridge={toggleBridge}
+        onToggleAutoLaunch={toggleAutoLaunch}
       />
       <LogList
         entries={visibleLogs}
@@ -182,6 +193,7 @@ function TitleBar({ version }: { version: string }) {
  */
 function Toolbar({
   running,
+  autostart,
   consoleUrl,
   query,
   filter,
@@ -190,8 +202,10 @@ function Toolbar({
   onFilterChange,
   onToggleAutoScroll,
   onToggleBridge,
+  onToggleAutoLaunch,
 }: {
   running: boolean;
+  autostart: boolean;
   consoleUrl: string | null;
   query: string;
   filter: LevelFilter;
@@ -200,6 +214,7 @@ function Toolbar({
   onFilterChange: (value: LevelFilter) => void;
   onToggleAutoScroll: () => void;
   onToggleBridge: () => void;
+  onToggleAutoLaunch: () => void;
 }) {
   return (
     <div className="toolbar">
@@ -230,6 +245,12 @@ function Toolbar({
           icon={Trash2}
           label="清空"
           onClick={() => void window.trayApi.clearLogs()}
+        />
+        <ToolbarButton
+          icon={Power}
+          label="开机自启"
+          tone={autostart ? 'primary' : 'default'}
+          onClick={onToggleAutoLaunch}
         />
       </div>
 

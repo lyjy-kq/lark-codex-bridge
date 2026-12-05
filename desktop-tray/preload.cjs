@@ -53,6 +53,7 @@ contextBridge.exposeInMainWorld('trayApi', {
   clearLogs: () => ipcRenderer.invoke('logs:clear'),
   hide: () => ipcRenderer.invoke('window:hide'),
   getState: () => ipcRenderer.invoke('state:get'),
+  setAutoLaunch: (enabled) => ipcRenderer.invoke('autostart:set', enabled),
   onLog: subscribeLog,
   onState: subscribeState,
   onClear: subscribeClear,

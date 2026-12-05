@@ -20,6 +20,7 @@ interface TrayState {
   consoleUrl: string | null;
   logsDir: string;
   version: string;
+  autostart: boolean;
 }
 
 /** preload 暴露给渲染进程的最小 API。 */
@@ -32,6 +33,7 @@ interface TrayApi {
   clearLogs: () => Promise<unknown>;
   hide: () => Promise<unknown>;
   getState: () => Promise<TrayState>;
+  setAutoLaunch: (enabled: boolean) => Promise<boolean>;
   onLog: (callback: (entry: TrayLogEntry) => void) => () => void;
   onState: (callback: (state: TrayState) => void) => () => void;
   onClear: (callback: () => void) => () => void;
