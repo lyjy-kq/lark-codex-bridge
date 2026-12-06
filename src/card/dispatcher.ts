@@ -66,7 +66,9 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
   const raw = (deps.evt as CardActionEvent & { raw?: unknown }).raw as
     | { action?: { form_value?: Record<string, unknown> } }
     | undefined;
-  const formValue = raw?.action?.form_value;
+  // SDK 新版本已经把 form_value 提升到 evt.action.formValue；保留 raw 读取
+  // 作为旧版本兼容。
+  const formValue = deps.evt.action.formValue ?? raw?.action?.form_value;
 
   // Resolve the click's session scope. For topic groups we need to know
   // the message's thread_id so the action targets the right topic's

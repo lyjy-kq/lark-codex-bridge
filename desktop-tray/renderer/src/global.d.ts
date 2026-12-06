@@ -37,6 +37,7 @@ interface TrayApi {
   onLog: (callback: (entry: TrayLogEntry) => void) => () => void;
   onState: (callback: (state: TrayState) => void) => () => void;
   onClear: (callback: () => void) => () => void;
+  onConsoleUrl: (callback: (url: string) => void) => () => void;
 }
 
 interface Window {

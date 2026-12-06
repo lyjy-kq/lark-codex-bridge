@@ -5,6 +5,7 @@ import type {
 } from '@larksuite/channel';
 import { createLarkChannel } from '@larksuite/channel';
 import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { modelLabel, normalizeModelSelection, resolveModelArg } from '../agent/models';
 import {
@@ -72,9 +73,10 @@ import { MessageIdDeduper } from './message-id-deduper';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { lookupMessageThreadId } from './thread-id';
-import { addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
 import type { AppPaths } from '../config/app-paths';
+import { resolveAppPaths } from '../config/app-paths';
+import { readRecentCodexThreadMessages } from '../session/codex-history';
 import {
   consumeCotEvents,
   CotClient,
@@ -84,7 +86,6 @@ import {
 
 const DEBOUNCE_MS = 600;
 const STREAM_TERMINAL_GRACE_MS = 3000;
-const REACTION_CLEANUP_GRACE_MS = 1000;
 
 // Lark SDK logs API errors at error level even when the caller catches them.
 // These specific codes are EXPECTED in our flow (wiki-node lookup that
@@ -95,6 +96,37 @@ const SUPPRESSED_API_ERROR_CODES = new Set([
   1069307, // drive.fileComment.get "not exist" — fall back to .list
   1069302, // drive.fileCommentReply.create — whole-doc comments don't accept replies; fall back to fileComment.create
 ]);
+
+/**
+ * 把 SDK 泛化连接错误里的 cause 展开到 message。
+ *
+ * 例如 bot identity 失败的真实原因是
+ * `failed to get tenant_access_token, code: 21001, msg: ...`，
+ * 不展开时界面只能看到 "could not resolve bot identity"。
+ */
+function enrichConnectError(err: unknown, cfg: AppConfig): Error {
+  if (!(err instanceof Error)) return new Error(String(err));
+  const cause = (err as { cause?: unknown }).cause;
+  const detail =
+    cause instanceof Error
+      ? cause.message
+      : typeof cause === 'string'
+        ? cause
+        : '';
+  if (!detail || err.message.includes(detail)) return err;
+  let hint = '';
+  if (detail.includes('21001')) {
+    const base =
+      cfg.accounts.app.tenant === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
+    hint =
+      `请打开 ${base}/app/${cfg.accounts.app.id}/baseinfo 检查：` +
+      '应用需为企业自建应用（个人版/豆包账号可能不支持）、已启用并发布，IP 白名单需放行或关闭';
+  } else if (detail.includes('10014')) {
+    hint = 'App Secret 不正确，请在飞书开放平台重新复制最新 Secret';
+  }
+  const separator = hint ? (/[。.!?]$/.test(detail) ? '' : '。') : '';
+  return new Error(`${err.message}：${detail}${separator}${hint}`, { cause: err });
+}
 
 const SUPPRESSED_ENDPOINT_API_ERRORS = [
   {
@@ -328,6 +360,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           lastRunModelByScope,
           scope,
           mode,
+          pending,
         });
       } catch (err) {
         log.fail('flush', err);
@@ -357,6 +390,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           projectStore: deps.projectStore,
           activeRuns,
           pending,
+          media,
           msg,
           controls,
           chatModeCache,
@@ -481,7 +515,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     controls.meeting = meetingManager;
   }
 
-  await channel.connect();
+  try {
+    await channel.connect();
+  } catch (err) {
+    // SDK 只抛泛化文案（could not resolve bot identity...），真正的飞书
+    // 返回码藏在 cause 里。把 cause 拼进 message，网页端/日志才能看到
+    // 21001 / 10014 这类可操作的信息。
+    throw enrichConnectError(err, cfg);
+  }
   const ownerRefresh = createOwnerRefreshController({
     controls,
     source: channel,
@@ -639,6 +680,7 @@ interface IntakeDeps {
   projectStore?: ProjectStore;
   activeRuns: ActiveRuns;
   pending: PendingQueue;
+  media: MediaCache;
   msg: NormalizedMessage;
   controls: Controls;
   chatModeCache: ChatModeCache;
@@ -665,6 +707,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     projectStore,
     activeRuns,
     pending,
+    media,
     msg,
     controls,
     chatModeCache,
@@ -825,6 +868,21 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
+  // Codex 正在执行时，把新消息作为 steer 注入当前回合，而不是等它结束。
+  // Claude 或回合尚未就绪时 steer 不可用，继续走原有 pending 队列。
+  if (await trySteerActiveRun({ scope, msg: emsg, activeRuns, media, controls })) {
+    await channel
+      .send(
+        msg.chatId,
+        { markdown: '已并入当前任务，Codex 会继续处理。' },
+        { replyTo: msg.messageId, ...(threadId ? { replyInThread: true } : {}) },
+      )
+      .catch((err) =>
+        log.warn('intake', 'steer-ack-failed', { error: String(err) }),
+      );
+    return;
+  }
+
   const queued = pending.tryPush(scope, emsg);
   if (!queued.accepted) {
     if (!overflowNotifiedScopes.has(scope)) {
@@ -838,6 +896,81 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
   log.info('intake', 'queued', { scope, queueSize: queued.size, debounceMs: DEBOUNCE_MS });
+}
+
+/**
+ * 尝试把运行中的新消息注入 Codex 当前回合。
+ *
+ * 只有具备 steer 能力的 AgentRun 才会命中。附件复用 MediaCache 下载：
+ * 图片作为 localImage 一起发送，其他附件路径写入 prompt 供 agent 读取。
+ */
+async function trySteerActiveRun(input: {
+  scope: string;
+  msg: NormalizedMessage;
+  activeRuns: ActiveRuns;
+  media: MediaCache;
+  controls: Controls;
+}): Promise<boolean> {
+  const handle = input.activeRuns.get(input.scope);
+  if (!handle || handle.interrupted || !handle.run.steer) return false;
+  const text = input.msg.content.trim();
+  if (!text && input.msg.resources.length === 0) return false;
+
+  let attachments: LocalAttachment[] = [];
+  if (input.msg.resources.length > 0) {
+    try {
+      attachments = await input.media.resolve(
+        input.msg.resources.map((resource) => ({
+          messageId: input.msg.messageId,
+          resource,
+        })),
+        input.controls.profileConfig.attachments,
+      );
+    } catch (err) {
+      log.warn('intake', 'steer-attachment-failed', {
+        scope: input.scope,
+        msgId: input.msg.messageId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  const accepted = attachments.filter((attachment) => attachment.decision === 'accepted');
+  const images = accepted
+    .filter((attachment) => attachment.kind === 'image')
+    .map((attachment) => attachment.absPath);
+  const promptText = text || (accepted.length > 0 ? '请看下面的附件。' : '');
+  if (!promptText) return false;
+  const sender = input.msg.senderName?.trim() || '用户';
+  const prompt = buildAgentPrompt({
+    context: {
+      chatId: input.msg.chatId,
+      chatType: input.msg.chatType,
+      senderId: input.msg.senderId,
+      ...(input.msg.senderName ? { senderName: input.msg.senderName } : {}),
+      ...(input.msg.threadId ? { threadId: input.msg.threadId } : {}),
+      source: 'im',
+    },
+    userInput: `[${sender}] ${promptText}`,
+    attachments: accepted.map(toPromptAttachment),
+  });
+  try {
+    await handle.run.steer({ prompt, ...(images.length > 0 ? { images } : {}) });
+  } catch (err) {
+    log.warn('intake', 'steer-failed', {
+      scope: input.scope,
+      msgId: input.msg.messageId,
+      err: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  }
+  log.info('intake', 'steer', {
+    scope: input.scope,
+    msgId: input.msg.messageId,
+    chars: prompt.length,
+  });
+  return true;
 }
 
 interface RunBatchDeps {
@@ -857,6 +990,152 @@ interface RunBatchDeps {
   lastRunModelByScope: Map<string, string>;
   scope: string;
   mode: ChatMode;
+  pending: PendingQueue;
+}
+
+const THREAD_RECOVERY_MARKER = '[thread-writer-recovery]';
+
+/** 解析当前 profile 实际使用的 Codex home。 */
+function resolveCodexHome(controls: Controls): string {
+  const configured = controls.profileConfig.codex?.codexHome;
+  if (configured) return configured;
+  if (controls.profileConfig.codex?.inheritCodexHome === false) {
+    const appPaths = resolveAppPaths({
+      rootDir: dirname(controls.configPath),
+      profile: controls.profile,
+    });
+    return join(appPaths.profileDir, 'codex-home');
+  }
+  return join(homedir(), '.codex');
+}
+
+/**
+ * 处理 Codex thread writer lock 冲突。
+ *
+ * 发生冲突时当前 thread 无法继续写入。这里会：
+ * 1. 告诉用户发生了什么；
+ * 2. 标记下一次运行创建全新 thread；
+ * 3. 从旧 thread 的 rollout 读取最近 10 条对话；
+ * 4. 把上下文 + 当前用户消息重新入队，让新 thread 接着处理。
+ *
+ * @returns true 表示已经接管错误处理，调用方不要再发通用失败回复。
+ */
+async function recoverFromThreadWriterConflict(input: {
+  channel: LarkChannel;
+  scope: string;
+  batch: NormalizedMessage[];
+  state: RunState;
+  threadId?: string;
+  cwdRealpath: string;
+  policyFingerprint: string;
+  sessions: SessionStore;
+  sessionCatalog?: SessionCatalog;
+  controls: Controls;
+  pending: PendingQueue;
+  sendOpts: { replyTo: string; replyInThread?: boolean };
+}): Promise<boolean> {
+  if (input.controls.profileConfig.agentKind !== 'codex') return false;
+  const error = input.state.terminal === 'error' ? input.state.errorMsg ?? '' : '';
+  if (!/already has an active writer|thread-store conflict/i.test(error)) return false;
+  const conflictThreadId =
+    error.match(/thread\s+([0-9a-z-]+)\s+already has an active writer/i)?.[1] ??
+    input.threadId;
+
+  const last = input.batch[input.batch.length - 1];
+  if (!last) return true;
+  const alreadyRecovered = input.batch.some((message) =>
+    message.content.includes(THREAD_RECOVERY_MARKER),
+  );
+  if (alreadyRecovered) {
+    await input.channel
+      .send(
+        last.chatId,
+        {
+          markdown:
+            '⚠️ 新会话仍然被另一个 Codex 进程占用。请停止调试进程，执行 `pnpm dev:clean` 后重新启动 bridge。',
+        },
+        input.sendOpts,
+      )
+      .catch((err) => log.warn('agent', 'thread-conflict-recovery-notice-failed', { err: String(err) }));
+    return true;
+  }
+
+  // 先让下一次运行创建全新 thread；旧 thread 保留在 Codex rollout 里可查。
+  input.sessions.markThreadClear(input.scope);
+  input.sessionCatalog?.archiveActive({
+    scopeId: input.scope,
+    agentId: 'codex',
+    cwdRealpath: input.cwdRealpath,
+    policyFingerprint: input.policyFingerprint,
+  });
+
+  let recent: Awaited<ReturnType<typeof readRecentCodexThreadMessages>> = [];
+  if (conflictThreadId) {
+    try {
+      recent = await readRecentCodexThreadMessages({
+        codexHome: resolveCodexHome(input.controls),
+        threadId: conflictThreadId,
+        limit: 10,
+      });
+    } catch (err) {
+      log.warn('agent', 'thread-conflict-history-read-failed', {
+        threadId: conflictThreadId,
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const currentText = input.batch
+    .map((message) => message.content.trim())
+    .filter(Boolean)
+    .join('\n\n');
+  const history = recent
+    .map((message) => `${message.role === 'user' ? '用户' : '助手'}：${message.text}`)
+    .join('\n\n');
+  const boundedHistory =
+    history.length > 20_000 ? `（较早历史已截断）\n${history.slice(-20_000)}` : history;
+  const context = [
+    THREAD_RECOVERY_MARKER,
+    '上一个 Codex thread 被其他进程占用，系统已自动开启新会话。',
+    boundedHistory
+      ? `以下是原 thread 最近 ${recent.length} 条对话，请作为上下文继续：\n\n${boundedHistory}`
+      : '没有读取到旧 thread 的历史消息，请仅根据当前用户消息继续。',
+    `当前用户消息：\n${currentText}`,
+  ].join('\n\n');
+
+  const synthetic: NormalizedMessage = {
+    messageId: last.messageId,
+    chatId: last.chatId,
+    chatType: last.chatType,
+    ...(last.threadId ? { threadId: last.threadId } : {}),
+    senderId: last.senderId,
+    senderName: last.senderName,
+    content: context,
+    rawContentType: 'text',
+    resources: input.batch.flatMap((message) => message.resources),
+    mentions: [],
+    mentionAll: false,
+    mentionedBot: true,
+    createTime: Date.now(),
+  };
+  const queued = input.pending.tryPush(input.scope, synthetic);
+
+  const notice = queued.accepted
+    ? `⚠️ 当前 Codex thread 被另一个 Codex 进程占用（常见于调试重启后残留的 app-server）。\n\n` +
+      (recent.length > 0
+        ? `已自动切换到新会话，并用最近 ${recent.length} 条对话作为上下文重新发起本次请求。`
+        : '已自动切换到新会话，并重新发起本次请求（旧 thread 历史未能读取）。')
+    : '⚠️ 当前 Codex thread 被另一个 Codex 进程占用，且自动恢复队列已满。请稍后重新发送消息。';
+  await input.channel
+    .send(last.chatId, { markdown: notice }, input.sendOpts)
+    .catch((err) => log.warn('agent', 'thread-conflict-recovery-notice-failed', { err: String(err) }));
+  log.info('agent', 'thread-conflict-recovered', {
+    scope: input.scope,
+    threadId: conflictThreadId,
+    historyMessages: recent.length,
+    queued: queued.accepted,
+  });
+  return true;
 }
 
 async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
@@ -876,6 +1155,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     lastRunModelByScope,
     scope,
     mode,
+    pending,
   } = deps;
   if (batch.length === 0) return;
   const firstMsg = batch[0];
@@ -1107,6 +1387,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       event: evt,
       projectRoute,
       projectStore,
+      // 只有“新建 thread 且继承上次 /model 选择”时，才把 model/effort
+      // 固定到 catalog；null 表示显式默认，避免第二次运行回落到 profile。
+      ...(flow.inheritModelSelection
+        ? { model: flow.model ?? null, reasoningEffort: flow.reasoningEffort ?? null }
+        : {}),
     });
     if (evt.type === 'system' && evt.sessionId) {
       log.info('session', 'set', { sessionId: evt.sessionId });
@@ -1163,6 +1448,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     if (getShowToolCalls(controls.cfg)) return state;
     return { ...state, blocks: state.blocks.filter((b) => b.kind !== 'tool') };
   };
+  // 流式阶段只展示文字输出；工具调用等过程细节留给最终总结卡片。
+  // 这样进度流不会因为连续工具调用而刷屏，结束后的总结仍保留完整信息。
+  const filterForStream = (state: RunState): RunState =>
+    state.blocks.some((b) => b.kind === 'tool')
+      ? { ...state, blocks: state.blocks.filter((b) => b.kind !== 'tool') }
+      : state;
   const cardRenderOptions = callbackAuth
     ? {
         signCallback: (action: string) =>
@@ -1177,13 +1468,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           }),
       }
     : {};
-
-  // For non-card modes Claude's output doesn't surface visually until either
-  // a first streamed token (markdown mode) or the whole run ends (text mode).
-  // Add a "Typing" reaction to the triggering message as an instant ack, but
-  // never let that outbound API call block agent event draining.
-  const reactionPromise =
-    cotEnabled || replyMode === 'card' ? undefined : addWorkingReaction(channel, lastMsg.messageId);
 
   try {
     if (cotEnabled) {
@@ -1224,6 +1508,24 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
             reason: cotPublisher.degradedReason,
           });
         }
+        if (
+          await recoverFromThreadWriterConflict({
+            channel,
+            scope,
+            batch,
+            state: finalState,
+            threadId: flow.resumeFrom,
+            cwdRealpath: flow.policy.cwdRealpath,
+            policyFingerprint: flow.policy.policyFingerprint,
+            sessions,
+            sessionCatalog,
+            controls,
+            pending,
+            sendOpts,
+          })
+        ) {
+          return;
+        }
         await sendFinalReply({
           channel,
           chatId,
@@ -1249,12 +1551,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           chatId,
           {
             card: {
-              initial: renderCard(initialState, cardRenderOptions),
+              initial: renderCard(filterForStream(initialState), cardRenderOptions),
               producer: async (ctrl) => {
                 producerStarted = true;
                 if (progress.abandoned()) return;
                 cardCtrl = ctrl;
-                await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
+                await ctrl.update(renderCard(filterForStream(latestState), cardRenderOptions));
                 await renderDone;
               },
             },
@@ -1272,9 +1574,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         outputBudget,
         async (state) => {
           latestState = state;
-          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
+          if (shouldOpenProgressStream(filterForStream(state))) progress.ensureOpen();
           if (cardCtrl) {
-            await cardCtrl.update(renderCard(filterForPrefs(state), cardRenderOptions));
+            await cardCtrl.update(renderCard(filterForStream(state), cardRenderOptions));
           }
         },
       );
@@ -1286,10 +1588,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           producerStarted: () => producerStarted,
           fallback: async (state) => {
             if (controls.profileConfig.agentKind === 'codex') return;
-            if (renderText(filterForPrefs(state)).trim() === '') return;
+            if (renderText(filterForStream(state)).trim() === '') return;
             await channel.send(
               chatId,
-              { card: renderCard(filterForPrefs(state), cardRenderOptions) },
+              { card: renderCard(filterForStream(state), cardRenderOptions) },
               sendOpts,
             );
           },
@@ -1298,8 +1600,26 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         if (controls.profileConfig.agentKind !== 'codex') throw err;
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
-      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      await recallIfEmptyStreamedReply(channel, progress, filterForStream(latestState), scope);
       if (controls.profileConfig.agentKind === 'codex') {
+        if (
+          await recoverFromThreadWriterConflict({
+            channel,
+            scope,
+            batch,
+            state: latestState,
+            threadId: flow.resumeFrom,
+            cwdRealpath: flow.policy.cwdRealpath,
+            policyFingerprint: flow.policy.policyFingerprint,
+            sessions,
+            sessionCatalog,
+            controls,
+            pending,
+            sendOpts,
+          })
+        ) {
+          return;
+        }
         await sendFinalReply({
           channel,
           chatId,
@@ -1308,6 +1628,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           replyMode,
           sendOpts,
           cardRenderOptions,
+          previousBody:
+            progress.opened() && !progress.abandoned()
+              ? renderText(filterForStream(latestState))
+              : undefined,
         });
       }
     } else if (replyMode === 'markdown') {
@@ -1322,7 +1646,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
               producerStarted = true;
               if (progress.abandoned()) return;
               markdownCtrl = ctrl;
-              await ctrl.setContent(renderText(filterForPrefs(latestState)));
+              await ctrl.setContent(renderText(filterForStream(latestState)));
               await renderDone;
             },
           },
@@ -1339,9 +1663,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         outputBudget,
         async (state) => {
           latestState = state;
-          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
+          if (shouldOpenProgressStream(filterForStream(state))) progress.ensureOpen();
           if (markdownCtrl) {
-            await markdownCtrl.setContent(renderText(filterForPrefs(state)));
+            await markdownCtrl.setContent(renderText(filterForStream(state)));
           }
         },
       );
@@ -1353,7 +1677,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           producerStarted: () => producerStarted,
           fallback: async (state) => {
             if (controls.profileConfig.agentKind === 'codex') return;
-            const body = renderText(filterForPrefs(state));
+            const body = renderText(filterForStream(state));
             if (body.trim()) {
               await channel.send(chatId, { markdown: body }, sendOpts);
             }
@@ -1363,8 +1687,26 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         if (controls.profileConfig.agentKind !== 'codex') throw err;
         log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
       }
-      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
+      await recallIfEmptyStreamedReply(channel, progress, filterForStream(latestState), scope);
       if (controls.profileConfig.agentKind === 'codex') {
+        if (
+          await recoverFromThreadWriterConflict({
+            channel,
+            scope,
+            batch,
+            state: latestState,
+            threadId: flow.resumeFrom,
+            cwdRealpath: flow.policy.cwdRealpath,
+            policyFingerprint: flow.policy.policyFingerprint,
+            sessions,
+            sessionCatalog,
+            controls,
+            pending,
+            sendOpts,
+          })
+        ) {
+          return;
+        }
         await sendFinalReply({
           channel,
           chatId,
@@ -1373,6 +1715,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           replyMode,
           sendOpts,
           cardRenderOptions,
+          previousBody:
+            progress.opened() && !progress.abandoned()
+              ? renderText(filterForStream(latestState))
+              : undefined,
         });
       }
     } else {
@@ -1389,6 +1735,24 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         outputBudget,
         async () => {},
       );
+      if (
+        await recoverFromThreadWriterConflict({
+          channel,
+          scope,
+          batch,
+          state: finalState,
+          threadId: flow.resumeFrom,
+          cwdRealpath: flow.policy.cwdRealpath,
+          policyFingerprint: flow.policy.policyFingerprint,
+          sessions,
+          sessionCatalog,
+          controls,
+          pending,
+          sendOpts,
+        })
+      ) {
+        return;
+      }
       await sendFinalReply({
         channel,
         chatId,
@@ -1406,7 +1770,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     log.fail('stream', err);
   } finally {
     activePolicyFingerprints.delete(scope);
-    scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
   }
 }
 
@@ -1477,7 +1840,7 @@ function createLazyProgressStream(
  * (`sendFinalReply`, or the stream fallback) instead of a card that would be
  * created only to be finished a moment later.
  *
- * `state` must already be `filterForPrefs`-projected, and emptiness is measured
+ * `state` must already be `filterForStream`-projected, and emptiness is measured
  * with `renderText` in both reply modes so it matches the rule
  * `recallIfEmptyStreamedReply` applies: a stream we open is one that survives.
  */
@@ -1518,7 +1881,8 @@ function finalReplyState(progress: LazyProgressStream, state: RunState): RunStat
  * empties a tool-only render. The SDK fills such a card with its "(no content)"
  * placeholder, so recall it instead of leaving noise in the chat.
  *
- * `finalState` must already be `filterForPrefs`-projected (what the user sees).
+ * `finalState` must already be `filterForStream`-projected (what the live
+ * progress stream shows; tool calls are intentionally hidden there).
  */
 async function recallIfEmptyStreamedReply(
   channel: LarkChannel,
@@ -1569,6 +1933,8 @@ async function sendFinalReply(input: {
   replyMode: ReturnType<typeof getMessageReplyMode>;
   sendOpts: { replyTo: string; replyInThread?: boolean };
   cardRenderOptions: { signCallback?: (action: string) => string };
+  /** 已经通过流式消息展示过的正文；内容相同则不再发第二条。 */
+  previousBody?: string;
 }): Promise<void> {
   const body = renderText(input.state);
 
@@ -1577,6 +1943,20 @@ async function sendFinalReply(input: {
   // rather than post an empty card that renders as "(no content)".
   if (!body.trim()) {
     log.info('outbound', 'skip-empty', { scope: input.scope, mode: input.replyMode });
+    return;
+  }
+
+  // Codex 有时会把已经流式输出过的全文再作为 final_text 返回一遍。
+  // 两段正文完全一致时保留流式消息，不再重复发总结。
+  if (
+    input.previousBody !== undefined &&
+    normalizeReplyBody(input.previousBody) === normalizeReplyBody(body)
+  ) {
+    log.info('outbound', 'skip-duplicate-final', {
+      scope: input.scope,
+      mode: input.replyMode,
+      chars: body.length,
+    });
     return;
   }
 
@@ -1607,6 +1987,11 @@ async function sendFinalReply(input: {
     requireMessageReceipt(result, 'text');
     log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
   }
+}
+
+/** 比较两条回复正文时统一换行和首尾空白。 */
+function normalizeReplyBody(value: string): string {
+  return value.replace(/\r\n/g, '\n').trim();
 }
 
 function requireMessageReceipt(result: { messageId?: string }, type: string): void {
@@ -2102,40 +2487,6 @@ async function runFallbackReply(
   } catch (err) {
     log.fail('stream', err, { mode, step: 'fallback' });
   }
-}
-
-function scheduleWorkingReactionCleanup(
-  channel: LarkChannel,
-  messageId: string,
-  reactionPromise: Promise<string | undefined> | undefined,
-): void {
-  if (!reactionPromise) return;
-
-  void (async () => {
-    const reactionResult = reactionPromise.then(
-      (reactionId) => ({ ok: true as const, reactionId }),
-      (err) => ({ ok: false as const, err }),
-    );
-    const settled = await Promise.race([
-      reactionResult,
-      delay(REACTION_CLEANUP_GRACE_MS).then(() => undefined),
-    ]);
-
-    if (!settled) {
-      log.warn('reaction', 'cleanup-deferred', {
-        messageId,
-        graceMs: REACTION_CLEANUP_GRACE_MS,
-      });
-      void reactionResult.then((result) => {
-        if (!result.ok || !result.reactionId) return;
-        void removeReaction(channel, messageId, result.reactionId);
-      });
-      return;
-    }
-
-    if (!settled.ok || !settled.reactionId) return;
-    await removeReaction(channel, messageId, settled.reactionId);
-  })();
 }
 
 function delay(ms: number): Promise<void> {

@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute } from 'node:path';
+import { basename, dirname, isAbsolute } from 'node:path';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
 import { claudeCapability, codexCapability } from '../agent/capability';
 import { isMissingCodexThreadError } from '../agent/codex/app-server';
@@ -19,7 +19,12 @@ import type {
   NativeReasoningEffortOption,
   NativeThreadSettingsUpdate,
 } from '../agent/native-commands';
-import { DEFAULT_MODEL, normalizeModelSelection, supportedModels } from '../agent/models';
+import {
+  DEFAULT_MODEL,
+  normalizeModelSelection,
+  resolveModelArg,
+  supportedModels,
+} from '../agent/models';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
 import {
@@ -36,6 +41,14 @@ import {
   groupMsgScopeGrantCard,
   groupMsgScopeGrantedCard,
 } from '../card/config-card';
+import {
+  fileActionErrorCard,
+  fileBrowserCard,
+  filePreviewCard,
+  fileSearchCard,
+  fileUploadingCard,
+  fileUploadResultCard,
+} from '../card/file-browser-card';
 import { codexModelCard } from '../card/model-card';
 import { GROUP_MSG_SCOPE, hasGroupMsgScope } from '../bot/app-scope';
 import { requestScopeGrantLink } from '../bot/wizard';
@@ -88,11 +101,23 @@ import {
   type CodexThreadHistoryEntry,
   type ListCodexThreadHistoryOptions,
 } from '../session/codex-history';
-import type { SessionCatalog, SessionCatalogIdentity } from '../session/catalog';
+import type {
+  LastModelSelection,
+  SessionCatalog,
+  SessionCatalogIdentity,
+} from '../session/catalog';
 import { isAlive, readAndPrune, resolveTarget } from '../runtime/registry';
 import { readUiSidecar } from '../ui/sidecar';
 import type { SessionStore } from '../session/store';
 import { resolveWorkingDirectory } from '../policy/workspace';
+import {
+  FileBrowserError,
+  listDirectory,
+  readFilePreview,
+  resolveInsideWorkspace,
+  searchWorkspaceFiles,
+} from '../files/browser';
+import { DriveSyncError, saveFileToFeishuDrive } from '../lark-cli/drive-sync';
 import { evaluateRunPolicy } from '../policy/run-policy';
 import type { ProcessPool } from '../bot/process-pool';
 import type { RunExecutor } from '../runtime/run-executor';
@@ -108,7 +133,12 @@ import type { MeetingSession } from '../meeting/session';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
 import type { ProjectStore } from '../project/store';
 import { ProjectStoreError } from '../project/store';
-import { isProjectRole, type ProjectRole, type ProjectRouteResolution } from '../project/types';
+import {
+  isProjectRole,
+  type ProjectRecord,
+  type ProjectRole,
+  type ProjectRouteResolution,
+} from '../project/types';
 import type { SandboxMode } from '../config/profile-schema';
 
 export interface Controls {
@@ -189,6 +219,8 @@ interface ResumeCandidate {
   policyFingerprint: string;
   sessionId?: string;
   threadId?: string;
+  /** Codex thread 原始工作目录；恢复时需要切回该目录。 */
+  threadCwdRealpath?: string;
   expiresAt: number;
 }
 
@@ -205,6 +237,9 @@ const handlers: Record<string, Handler> = {
   '/goal': handleGoal,
   '/cd': handleCd,
   '/ws': handleWs,
+  // `/file` 是 `/files` 的常用单数写法，两个入口共用同一张文件浏览器卡片。
+  '/file': handleFiles,
+  '/files': handleFiles,
   '/resume': handleResume,
   '/status': handleStatus,
   '/help': handleHelp,
@@ -219,12 +254,9 @@ const handlers: Record<string, Handler> = {
   '/doc': handleDoc,
   '/invite': handleInvite,
   '/remove': handleRemove,
-<<<<<<< ours
   '/project': handleProject,
   '/role': handleRole,
-=======
   '/meeting': handleMeeting,
->>>>>>> theirs
 };
 
 /**
@@ -241,16 +273,15 @@ const ADMIN_COMMANDS = new Set([
   '/doctor',
   '/cd',
   '/ws',
+  '/file',
+  '/files',
   '/invite',
   '/remove',
-<<<<<<< ours
   '/project',
   '/role',
-=======
   // Joining a meeting makes the bot visible to every participant and exposes
   // meeting content to the agent — owner/admin only.
   '/meeting',
->>>>>>> theirs
 ]);
 
 function isAdminCommand(cmd: string): boolean {
@@ -422,7 +453,8 @@ async function handleClear(_args: string, ctx: CommandContext): Promise<void> {
 /**
  * 查询或更新 Codex 原生模型和推理强度。
  * 无参数展示当前设置和可用选项；带参数时只允许使用 app-server 返回的
- * 模型及其推理强度，并将设置写入当前 thread，避免保存无效配置。
+ * 模型及其推理强度。通过 scope 区分只改当前 thread、写目录默认还是
+ * 写全局默认；目录默认可以显式设置为跟随全局。
  *
  * @param args `/model` 后面的模型和推理强度参数。
  * @param ctx 当前消息的命令上下文。
@@ -453,25 +485,69 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
     await reply(ctx, `❌ 查询 Codex 模型失败：${commandFailureMessage(err)}`);
     return;
   }
-  const requested = args.trim();
+  // 卡片表单提交时参数在 formValue；普通文本命令仍走 args。
+  const requested = args.trim() || modelFormRequest(ctx);
   if (!requested) {
     await showCodexModelCard(ctx, models);
     return;
   }
 
-  const threadId = currentCodexThread(ctx);
-  if (!threadId) {
-    await reply(ctx, '当前还没有 Codex thread，请先发送一条任务后再切换模型。');
+  // 解析作用域前缀：global（全局默认）、dir（目录默认）、dir follow（跟随全局）。
+  const tokens = requested.split(/\s+/).filter(Boolean);
+  let scope: 'thread' | 'directory' | 'global' | 'directory-follow' = 'thread';
+  const first = tokens[0]?.toLowerCase();
+  if (first === 'global') {
+    scope = 'global';
+    tokens.shift();
+  } else if (first === 'dir' || first === 'directory') {
+    scope = 'directory';
+    tokens.shift();
+  }
+  if (scope === 'directory' && tokens[0]?.toLowerCase() === 'follow') {
+    scope = 'directory-follow';
+    tokens.shift();
+  }
+  if (scope === 'directory-follow' && tokens.length > 0) {
+    await reply(ctx, '用法：`/model dir follow`');
     return;
   }
 
-  const tokens = requested.split(/\s+/).filter(Boolean);
+  const workspace = await resolveWorkingDirectory(cwd);
+  const cwdRealpath = workspace.ok ? workspace.cwdRealpath : cwd;
+  if (scope === 'directory-follow') {
+    if (!ctx.sessionCatalog) {
+      await reply(ctx, '当前环境不支持持久化目录默认模型。');
+      return;
+    }
+    ctx.sessionCatalog.setDirectoryModelSelection(cwdRealpath, { followGlobal: true });
+    const result = `✓ 目录默认已设为跟随全局：\`${cwdRealpath}\``;
+    if (ctx.fromCardAction) {
+      await showCodexModelCard(ctx, models, result);
+      return;
+    }
+    await reply(ctx, result);
+    return;
+  }
+  const isDefaultScope = scope === 'global' || scope === 'directory';
+  const defaultScope = scope === 'global' || scope === 'directory' ? scope : undefined;
+  if (tokens.length === 0) {
+    await reply(
+      ctx,
+      '用法：`/model <模型 ID> [推理强度]`；`/model global <模型 ID> [推理强度]`；`/model dir <模型 ID> [推理强度]`；`/model dir follow`。',
+    );
+    return;
+  }
+
   const effortOnly = tokens[0]?.toLowerCase() === 'effort';
   const rawModelToken = effortOnly ? undefined : tokens[0];
   const modelToken = rawModelToken?.toLowerCase() === DEFAULT_MODEL ? DEFAULT_MODEL : rawModelToken;
   const effortToken = tokens[1]?.toLowerCase();
   if (tokens.length > 2 || (effortOnly && !effortToken)) {
-    await reply(ctx, '用法：`/model`；`/model <模型 ID> [推理强度]`；`/model effort <推理强度>`。');
+    await reply(
+      ctx,
+      '用法：`/model`；`/model <模型 ID> [推理强度]`；`/model effort <推理强度>`；' +
+        '`/model global <模型 ID> [推理强度]`；`/model dir <模型 ID> [推理强度]`；`/model dir follow`。',
+    );
     return;
   }
 
@@ -484,11 +560,39 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   }
 
   const currentModel = getCodexThreadModel(ctx);
+  const currentEffort = getCodexThreadReasoningEffort(ctx);
+  const threadId = currentCodexThread(ctx);
+  const globalDefault = ctx.sessionCatalog?.getLastModelSelection();
+  const directoryDefault = ctx.sessionCatalog?.getDirectoryModelSelection(cwdRealpath);
+  const concreteDirectoryDefault =
+    directoryDefault && !('followGlobal' in directoryDefault)
+      ? directoryDefault
+      : undefined;
+  const fallbackSelection = concreteDirectoryDefault ?? globalDefault;
+  const profileModel = resolveModelArg(
+    ctx.controls.profileConfig.agentKind,
+    ctx.controls.profileConfig.preferences.model,
+  );
+  const profileDefaultSelection: LastModelSelection | undefined = profileModel
+    ? { model: profileModel, reasoningEffort: null }
+    : undefined;
+  const baseDefaultSelection =
+    scope === 'global'
+      ? globalDefault ?? profileDefaultSelection
+      : fallbackSelection ?? profileDefaultSelection;
+  const baseDefaultModel =
+    baseDefaultSelection === undefined
+      ? profileModel
+      : baseDefaultSelection.model === null
+        ? DEFAULT_MODEL
+        : baseDefaultSelection.model;
   const effectiveModel = modelToken === DEFAULT_MODEL
     ? DEFAULT_MODEL
     : modelToken
       ? selected?.model ?? selected?.id
-      : currentModel;
+      : isDefaultScope
+        ? baseDefaultModel
+        : currentModel ?? (threadId ? profileModel : fallbackSelection?.model ?? profileModel);
   const modelForEffort = selected ?? models.find((model) => {
     const identifier = effectiveModel && effectiveModel !== DEFAULT_MODEL ? effectiveModel : undefined;
     return identifier ? model.id === identifier || model.model === identifier : model.isDefault;
@@ -514,9 +618,62 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   const selectedReasoningEffort = selectedEffort === 'default'
     ? null
     : selectedEffortOption?.reasoningEffort;
-  const settings: NativeThreadSettingsUpdate = {};
-  if (modelToken !== undefined) settings.model = selectedModel ?? null;
-  if (effortToken !== undefined) settings.reasoningEffort = selectedReasoningEffort;
+
+  // 默认 scope 需要持久化；thread scope 只改当前 thread，不再自动改默认值。
+  if (isDefaultScope && !ctx.sessionCatalog) {
+    await reply(ctx, '当前环境不支持持久化默认模型。');
+    return;
+  }
+
+  const defaultModelForSave =
+    modelToken !== undefined
+      ? modelToken === DEFAULT_MODEL
+        ? null
+        : selectedModel ?? null
+      : baseDefaultSelection?.model ?? null;
+  const defaultEffortForSave =
+    effortToken !== undefined ? selectedReasoningEffort ?? null : null;
+
+  // 没有 thread 时只允许保存默认值；当前会话没有可写的设置。
+  if (!threadId) {
+    if (!defaultScope) {
+      await reply(
+        ctx,
+        '当前还没有 Codex thread。请把下拉框的「应用范围」选择为「设为目录默认」或「设为全局默认」，再点应用。',
+      );
+      return;
+    }
+    saveModelDefault(
+      ctx,
+      defaultScope,
+      cwdRealpath,
+      defaultModelForSave,
+      defaultEffortForSave,
+    );
+    const result = defaultScopeResult(
+      defaultScope,
+      cwdRealpath,
+      defaultModelForSave,
+      defaultEffortForSave,
+      models,
+    );
+    if (ctx.fromCardAction) {
+      await showCodexModelCard(ctx, models, result);
+      return;
+    }
+    await reply(ctx, result);
+    return;
+  }
+
+  const settings: NativeThreadSettingsUpdate = isDefaultScope
+    ? { model: defaultModelForSave, reasoningEffort: defaultEffortForSave }
+    : {
+        ...(modelToken !== undefined ? { model: selectedModel ?? null } : {}),
+        ...(effortToken !== undefined
+          ? { reasoningEffort: selectedReasoningEffort }
+          : {}),
+      };
+
   let settingsToPersist = settings;
   let replacedMissingThread = false;
   try {
@@ -540,22 +697,124 @@ async function handleModel(args: string, ctx: CommandContext): Promise<void> {
   }
   persistCodexThreadSettings(ctx, settingsToPersist);
 
-  const modelLabel = selected?.displayName ?? selected?.id ?? selectedModel ?? effectiveModel ?? DEFAULT_MODEL;
-  const effortLabel =
-    selectedEffort === 'default'
+  if (isDefaultScope) {
+    saveModelDefault(
+      ctx,
+      defaultScope!,
+      cwdRealpath,
+      defaultModelForSave,
+      defaultEffortForSave,
+    );
+  }
+
+  const modelLabel = isDefaultScope
+    ? codexSelectionModelLabel(
+        models.find(
+          (model) =>
+            defaultModelForSave !== null &&
+            (model.id === defaultModelForSave || model.model === defaultModelForSave),
+        ),
+        defaultModelForSave,
+      )
+    : selected?.displayName ?? selected?.id ?? selectedModel ?? effectiveModel ?? DEFAULT_MODEL;
+  const effortLabel = isDefaultScope
+    ? defaultEffortForSave ?? modelForEffort?.defaultReasoningEffort ?? '模型默认'
+    : selectedEffort === 'default'
       ? modelForEffort?.defaultReasoningEffort ?? '模型默认'
       : selectedReasoningEffort ??
-        getCodexThreadReasoningEffort(ctx) ??
-        modelForEffort?.defaultReasoningEffort ??
-        '模型默认';
-  const result = replacedMissingThread
-    ? `✓ 原 Codex thread 已失效，已创建新的 thread 并更新设置：模型「${modelLabel}」，推理强度「${effortLabel}」。历史上下文无法恢复。`
-    : `✓ 当前 thread 设置已更新：模型「${modelLabel}」，推理强度「${effortLabel}」。`;
+        (modelToken !== undefined
+          ? modelForEffort?.defaultReasoningEffort ?? '模型默认'
+          : currentEffort ?? modelForEffort?.defaultReasoningEffort ?? '模型默认');
+  const result = isDefaultScope
+    ? defaultScopeResult(defaultScope!, cwdRealpath, defaultModelForSave, defaultEffortForSave, models) +
+      (replacedMissingThread ? '（原 thread 已失效，已创建新 thread）' : '')
+    : replacedMissingThread
+      ? `✓ 原 Codex thread 已失效，已创建新的 thread 并更新设置：模型「${modelLabel}」，推理强度「${effortLabel}」。历史上下文无法恢复。`
+      : `✓ 当前 thread 设置已更新：模型「${modelLabel}」，推理强度「${effortLabel}」。`;
   if (ctx.fromCardAction) {
     await showCodexModelCard(ctx, models, result);
     return;
   }
   await reply(ctx, result);
+}
+
+/** 持久化一份全局或目录默认模型。 */
+function saveModelDefault(
+  ctx: CommandContext,
+  scope: 'global' | 'directory',
+  cwd: string,
+  model: string | null,
+  reasoningEffort: string | null,
+): void {
+  if (!ctx.sessionCatalog) return;
+  if (scope === 'global') {
+    ctx.sessionCatalog.setLastModelSelection({ model, reasoningEffort });
+    return;
+  }
+  ctx.sessionCatalog.setDirectoryModelSelection(cwd, { model, reasoningEffort });
+}
+
+/** 生成设置默认模型后的用户可见结果。 */
+function defaultScopeResult(
+  scope: 'global' | 'directory',
+  cwd: string,
+  model: string | null,
+  reasoningEffort: string | null,
+  models: NativeModelSummary[],
+): string {
+  const summary = models.find(
+    (item) => model !== null && (item.id === model || item.model === model),
+  );
+  const modelLabel = codexSelectionModelLabel(summary, model);
+  const effortLabel =
+    reasoningEffort ?? summary?.defaultReasoningEffort ?? '模型默认';
+  const scopeLabel = scope === 'global' ? '全局默认' : '目录默认';
+  const suffix = scope === 'global' ? '' : `\n目录：\`${cwd}\``;
+  return `✓ 已设为${scopeLabel}：模型「${modelLabel}」，推理强度「${effortLabel}」。${suffix}`;
+}
+
+/** 把保存的模型选择转换成回复里的短标签。 */
+function codexSelectionModelLabel(
+  selected: NativeModelSummary | undefined,
+  model: string | null,
+): string {
+  if (model === null) return '默认';
+  return selected?.displayName ?? selected?.id ?? model;
+}
+
+/** 把持久化的默认模型选择格式化成卡片里的短标签。 */
+function formatModelSelectionLabel(
+  selection: LastModelSelection,
+  models: NativeModelSummary[],
+): string {
+  const model =
+    selection.model === null
+      ? '默认'
+      : models.find(
+          (item) => item.id === selection.model || item.model === selection.model,
+        )?.displayName ??
+        selection.model;
+  return `${model} · ${selection.reasoningEffort ?? '模型默认'}`;
+}
+
+/** 从 /model 卡片的表单值拼出与文本命令一致的参数串。 */
+function modelFormRequest(ctx: CommandContext): string {
+  if (!ctx.fromCardAction || !ctx.formValue) return '';
+  const scope =
+    typeof ctx.formValue.scope === 'string' ? ctx.formValue.scope.trim() : '';
+  const model =
+    typeof ctx.formValue.model === 'string' ? ctx.formValue.model.trim() : '';
+  const effort =
+    typeof ctx.formValue.reasoning_effort === 'string'
+      ? ctx.formValue.reasoning_effort.trim()
+      : '';
+  if (!model && !effort) return '';
+  const request =
+    !model ? `effort ${effort}` : effort ? `${model} ${effort}` : model;
+  if (scope === 'directory_follow') return 'dir follow';
+  if (scope === 'directory') return `dir ${request}`;
+  if (scope === 'global') return `global ${request}`;
+  return request;
 }
 
 /** 查询、设置或清除当前 Codex thread 的原生 goal。 */
@@ -769,6 +1028,444 @@ async function handleDoc(args: string, ctx: CommandContext): Promise<void> {
   await reply(ctx, '云文档评论现在不需要绑定工作区；在支持的文档评论里 @bot 即可触发回复。');
 }
 
+// ────────────── /files — 单卡片文件浏览器 ──────────────
+
+/** 飞书表单提交后客户端会短暂锁住卡片，过早更新会被回滚。 */
+const FILES_FORM_SETTLE_MS = 1_000;
+
+/**
+ * `/files` 命令入口。
+ *
+ * 所有分支最终都只更新同一张 managed card：目录、搜索、预览和云盘保存
+ * 结果都复用当前卡片的 messageId，不会每进一层目录新增一条消息。
+ */
+async function handleFiles(args: string, ctx: CommandContext): Promise<void> {
+  const root = effectiveWorkspaceCwd(ctx);
+  if (!root) {
+    await reply(
+      ctx,
+      '请先使用 `/cd <path>` 或 `/ws use <name>` 选择工作目录，再浏览文件。',
+    );
+    return;
+  }
+
+  // 表单提交的值在 formValue.path；普通按钮则通过 args 传入路径。
+  const formPath =
+    typeof ctx.formValue?.path === 'string'
+      ? ctx.formValue.path.trim()
+      : '';
+  const trimmed = args.trim();
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  const sub = tokens[0] ?? '';
+  const rest = tokens.slice(1).join(' ').trim();
+
+  // 表单提交会锁住卡片约 1 秒；同时搜索大仓库可能超过飞书回调时限。
+  // 因此先把工作整体挪到后台，1 秒后再更新同一张卡片。
+  if (ctx.fromCardAction && ctx.formValue !== undefined) {
+    const delayedCtx: CommandContext = { ...ctx, formValue: undefined };
+    const target = rest || formPath;
+    setTimeout(() => {
+      void (async () => {
+        try {
+          await openFilesTarget(delayedCtx, root, target);
+        } catch (err) {
+          const message =
+            err instanceof FileBrowserError || err instanceof DriveSyncError
+              ? err.message
+              : commandFailureMessage(err);
+          await showFilesCard(
+            delayedCtx,
+            fileActionErrorCard({ rootLabel: root, message }),
+          );
+        }
+      })().catch((err) => {
+        log.fail('command', err, { step: 'files-form-open' });
+      });
+    }, FILES_FORM_SETTLE_MS);
+    return;
+  }
+
+  try {
+    switch (sub) {
+      case 'open':
+        // 普通按钮的路径在 rest；只有表单提交时 rest 为空、formPath 才有值。
+        await openFilesTarget(ctx, root, rest || formPath);
+        return;
+      case 'page':
+        await openFilesPage(ctx, root, rest);
+        return;
+      case 'home':
+        await showFilesDirectory(ctx, root, '');
+        return;
+      case 'search':
+        await showFilesSearch(ctx, root, rest || formPath);
+        return;
+      case 'upload':
+        await uploadFilesTarget(ctx, root, rest || formPath);
+        return;
+      default:
+        // `/files src/index.ts` 这种自然写法直接当作路径处理。
+        await openFilesTarget(ctx, root, trimmed);
+        return;
+    }
+  } catch (err) {
+    const message =
+      err instanceof FileBrowserError || err instanceof DriveSyncError
+        ? err.message
+        : commandFailureMessage(err);
+    await showFilesCard(
+      ctx,
+      fileActionErrorCard({ rootLabel: root, message }),
+    );
+  }
+}
+
+/**
+ * 打开一个相对路径。
+ *
+ * 路径不存在时不直接报错，而是回退到文件名/路径搜索，这样用户在输入框
+ * 里只记得部分文件名也能找到目标。
+ */
+async function openFilesTarget(
+  ctx: CommandContext,
+  root: string,
+  rel: string,
+): Promise<void> {
+  const target = rel.trim();
+  if (!target) {
+    await showFilesDirectory(ctx, root, '');
+    return;
+  }
+
+  try {
+    const resolved = await resolveInsideWorkspace(root, target);
+    if (resolved.kind === 'directory') {
+      await showFilesDirectory(ctx, root, resolved.relPath);
+      return;
+    }
+    await showFilesPreview(ctx, root, resolved.relPath, 1);
+  } catch (err) {
+    if (err instanceof FileBrowserError && err.code === 'not-found') {
+      await showFilesSearch(ctx, root, target);
+      return;
+    }
+    throw err;
+  }
+}
+
+/** 展示目录的指定页。 */
+async function showFilesDirectory(
+  ctx: CommandContext,
+  root: string,
+  rel: string,
+  page = 1,
+): Promise<void> {
+  const directory = await listDirectory(root, rel, page);
+  await showFilesCard(
+    ctx,
+    fileBrowserCard({ rootLabel: root, ...directory }),
+  );
+}
+
+/** 展示文件的指定预览页。 */
+async function showFilesPreview(
+  ctx: CommandContext,
+  root: string,
+  rel: string,
+  page: number,
+): Promise<void> {
+  const preview = await readFilePreview(root, rel, page);
+  await showFilesCard(
+    ctx,
+    filePreviewCard({ rootLabel: root, ...preview }),
+  );
+}
+
+/**
+ * 目录/文件共用的分页入口。
+ *
+ * 卡片按钮把 `{ path, page }` 编码成 JSON 放在 `arg` 里，避免路径中的
+ * 空格被命令层拆开。
+ */
+async function openFilesPage(
+  ctx: CommandContext,
+  root: string,
+  raw: string,
+): Promise<void> {
+  let rel = raw;
+  let page = 1;
+  try {
+    const parsed = JSON.parse(raw) as { path?: unknown; page?: unknown };
+    if (typeof parsed.path === 'string') rel = parsed.path;
+    if (typeof parsed.page === 'number' && Number.isFinite(parsed.page)) {
+      page = Math.max(1, Math.floor(parsed.page));
+    }
+  } catch {
+    // 不是 JSON 时按“路径 + 第一页”处理。
+  }
+
+  const resolved = await resolveInsideWorkspace(root, rel);
+  if (resolved.kind === 'directory') {
+    await showFilesDirectory(ctx, root, resolved.relPath, page);
+    return;
+  }
+  await showFilesPreview(ctx, root, resolved.relPath, page);
+}
+
+/** 按文件名/路径搜索并展示结果。 */
+async function showFilesSearch(
+  ctx: CommandContext,
+  root: string,
+  query: string,
+): Promise<void> {
+  const trimmed = query.trim();
+  if (!trimmed) {
+    await showFilesDirectory(ctx, root, '');
+    return;
+  }
+  const found = await searchWorkspaceFiles(root, trimmed, 20);
+  await showFilesCard(
+    ctx,
+    fileSearchCard({
+      rootLabel: root,
+      query: trimmed,
+      ...found,
+    }),
+  );
+}
+
+/**
+ * 把文件保存到用户云盘：我的空间/<项目名>/<文件名>。
+ *
+ * 这里直接调用 lark-cli，不创建 agent run；同名文件通过 file_token 原地
+ * 覆盖，因此返回的链接不会变化。
+ */
+async function uploadFilesTarget(
+  ctx: CommandContext,
+  root: string,
+  rel: string,
+): Promise<void> {
+  const resolved = await resolveInsideWorkspace(root, rel);
+  if (resolved.kind !== 'file') {
+    await showFilesCard(
+      ctx,
+      fileActionErrorCard({
+        rootLabel: root,
+        message: '只能保存文件，目录不能直接保存到云盘。',
+        relPath: resolved.relPath,
+        retry: false,
+      }),
+    );
+    return;
+  }
+
+  const cwdName = basename(root);
+  const projectName =
+    ctx.projectRoute?.project.name?.trim() ||
+    (cwdName && cwdName !== 'default' ? cwdName : ctx.controls.profile);
+
+  // 个人云盘必须以用户身份写入；团队版强制 bot-only，提前给出可行动的提示。
+  if (ctx.controls.profileConfig.mode === 'team') {
+    await showFilesCard(
+      ctx,
+      fileActionErrorCard({
+        rootLabel: root,
+        message:
+          '团队版 profile 强制使用应用身份，无法保存到你的个人云盘。请改用个人版 profile。',
+        relPath: resolved.relPath,
+        retry: false,
+      }),
+    );
+    return;
+  }
+  if (ctx.controls.profileConfig.larkCli.identityPreset !== 'user-default') {
+    await showFilesCard(
+      ctx,
+      fileActionErrorCard({
+        rootLabel: root,
+        message:
+          '当前 profile 只允许应用身份，无法写入你的个人云盘。请管理员在 `/config` 开启「允许用户身份」，并完成 lark-cli 云盘授权。',
+        relPath: resolved.relPath,
+        retry: false,
+      }),
+    );
+    return;
+  }
+
+  // 卡片回调有响应时限；上传放到后台，先把卡片切到“上传中”，完成后
+  // 再原地更新。文本命令没有回调时限，直接等待即可。
+  if (ctx.fromCardAction) {
+    const channel = ctx.channel;
+    const chatId = ctx.msg.chatId;
+    const replyOptions = commandReplyOptions(ctx);
+    let messageId = ctx.msg.messageId;
+    void (async () => {
+      messageId = await updateFilesCardInPlace(
+        channel,
+        chatId,
+        messageId,
+        replyOptions,
+        fileUploadingCard({
+          rootLabel: root,
+          relPath: resolved.relPath,
+          folderName: projectName,
+          fileName: basename(resolved.absPath),
+        }),
+      );
+      try {
+        const saved = await saveFileToFeishuDrive({
+          profile: ctx.controls.profile,
+          rootDir: dirname(ctx.controls.configPath),
+          configPath: ctx.controls.configPath,
+          projectName,
+          localPath: resolved.absPath,
+          fileName: basename(resolved.absPath),
+        });
+        await updateFilesCardInPlace(
+          channel,
+          chatId,
+          messageId,
+          replyOptions,
+          fileUploadResultCard({
+            rootLabel: root,
+            relPath: resolved.relPath,
+            folderName: saved.folderName,
+            fileName: saved.fileName,
+            ...(saved.url ? { url: saved.url } : {}),
+            updated: saved.updated,
+          }),
+        );
+      } catch (err) {
+        const message =
+          err instanceof DriveSyncError
+            ? err.message
+            : commandFailureMessage(err);
+        await updateFilesCardInPlace(
+          channel,
+          chatId,
+          messageId,
+          replyOptions,
+          fileActionErrorCard({
+            rootLabel: root,
+            message,
+            relPath: resolved.relPath,
+          }),
+        );
+      }
+    })().catch((err) => {
+      log.fail('command', err, { step: 'files-upload-background' });
+    });
+    return;
+  }
+
+  try {
+    const saved = await saveFileToFeishuDrive({
+      profile: ctx.controls.profile,
+      rootDir: dirname(ctx.controls.configPath),
+      configPath: ctx.controls.configPath,
+      projectName,
+      localPath: resolved.absPath,
+      fileName: basename(resolved.absPath),
+    });
+    await showFilesCard(
+      ctx,
+      fileUploadResultCard({
+        rootLabel: root,
+        relPath: resolved.relPath,
+        folderName: saved.folderName,
+        fileName: saved.fileName,
+        ...(saved.url ? { url: saved.url } : {}),
+        updated: saved.updated,
+      }),
+    );
+  } catch (err) {
+    const message =
+      err instanceof DriveSyncError ? err.message : commandFailureMessage(err);
+    await showFilesCard(
+      ctx,
+      fileActionErrorCard({
+        rootLabel: root,
+        message,
+        relPath: resolved.relPath,
+      }),
+    );
+  }
+}
+
+/**
+ * 异步更新文件卡片；managed card 映射丢失时回退成新卡片，并返回实际
+ * messageId 供后续更新继续使用。
+ */
+async function updateFilesCardInPlace(
+  channel: CommandContext['channel'],
+  chatId: string,
+  messageId: string,
+  replyOptions: { replyTo: string; replyInThread?: true },
+  card: object,
+): Promise<string> {
+  try {
+    await updateManagedCard(channel, messageId, card);
+    return messageId;
+  } catch (err) {
+    log.warn('command', 'files-card-update-fallback', {
+      err: String(err),
+    });
+    const sent = await sendManagedCard(channel, chatId, card, replyOptions);
+    return sent.messageId;
+  }
+}
+
+/**
+ * 发送或原地更新文件卡片。
+ *
+ * 文本命令第一次发一张 managed card；后续按钮点击都更新同一个 messageId。
+ * 表单提交需要延迟约 1 秒，否则飞书客户端会把更新覆盖回提交前的状态。
+ */
+async function showFilesCard(
+  ctx: CommandContext,
+  card: object,
+): Promise<void> {
+  const fromFormSubmit =
+    ctx.fromCardAction && ctx.formValue !== undefined;
+
+  if (fromFormSubmit) {
+    const messageId = ctx.msg.messageId;
+    const chatId = ctx.msg.chatId;
+    const channel = ctx.channel;
+    const replyOptions = commandReplyOptions(ctx);
+    setTimeout(() => {
+      void updateManagedCard(channel, messageId, card).catch((err) => {
+        log.warn('command', 'files-card-update-fallback', {
+          err: String(err),
+        });
+        return sendManagedCard(channel, chatId, card, replyOptions).catch(
+          (sendErr) => {
+            log.fail('command', sendErr, { step: 'files-card-fallback-send' });
+          },
+        );
+      });
+    }, FILES_FORM_SETTLE_MS);
+    return;
+  }
+
+  if (ctx.fromCardAction) {
+    await updateFilesCardInPlace(
+      ctx.channel,
+      ctx.msg.chatId,
+      ctx.msg.messageId,
+      commandReplyOptions(ctx),
+      card,
+    );
+    return;
+  }
+  await sendManagedCard(
+    ctx.channel,
+    ctx.msg.chatId,
+    card,
+    commandReplyOptions(ctx),
+  );
+}
+
 /** 处理项目注册、群聊绑定和项目状态命令。 */
 async function handleProject(args: string, ctx: CommandContext): Promise<void> {
   if (!ctx.projectStore) {
@@ -784,6 +1481,9 @@ async function handleProject(args: string, ctx: CommandContext): Promise<void> {
         return;
       case 'add':
         await handleProjectAdd(parts, ctx);
+        return;
+      case 'delete':
+        await handleProjectDelete(parts, ctx);
         return;
       case 'open':
         await handleProjectOpen(parts, ctx);
@@ -811,7 +1511,7 @@ async function handleProject(args: string, ctx: CommandContext): Promise<void> {
       default:
         await reply(
           ctx,
-          '用法：`/project list`、`/project add <名称> <绝对路径>`、`/project open <名称> [绝对路径]`、`/project bind <名称>`、`/project status`、`/project enable|disable <名称>`、`/project write <名称> on|off`、`/project unbind`',
+          '用法：`/project list`、`/project add <名称> <绝对路径>`、`/project delete <名称> confirm`、`/project open <名称> [绝对路径]`、`/project bind <名称>`、`/project status`、`/project enable|disable <名称>`、`/project write <名称> on|off`、`/project unbind`',
         );
     }
   } catch (err) {
@@ -832,9 +1532,11 @@ async function handleProjectOpen(parts: string[], ctx: CommandContext): Promise<
   }
   const requestedPath = parts.join(' ').trim();
   const project = requestedPath
-    ? await ctx.projectStore!.addProject(identifier, expandTilde(requestedPath), {
-        allowOutsideRoots: true,
-      })
+    ? (
+        await registerOrReuseProject(ctx, identifier, expandTilde(requestedPath), {
+          allowOutsideRoots: true,
+        })
+      ).project
     : ctx.projectStore!.findProject(identifier);
   if (!project) throw new ProjectStoreError('project-not-found', `未找到已登记项目：${identifier}`);
   if (!project.enabled) {
@@ -877,6 +1579,30 @@ async function handleProjectOpen(parts: string[], ctx: CommandContext): Promise<
   });
 }
 
+/**
+ * 登记项目；同名同目录时直接复用已有记录。
+ *
+ * `/project add` 和 `/project open <名称> <路径>` 都可能被重复执行。
+ * 只要名称和真实目录都一致，就说明目标状态已经达成，不应报
+ * duplicate-name；否则用户先 add 再带路径 open 时会永远建不出项目群。
+ */
+async function registerOrReuseProject(
+  ctx: CommandContext,
+  name: string,
+  requestedPath: string,
+  options: { allowOutsideRoots?: boolean } = {},
+): Promise<{ project: ProjectRecord; reused: boolean }> {
+  const existing = ctx.projectStore!.findProject(name);
+  if (existing) {
+    const workspace = await resolveWorkingDirectory(requestedPath);
+    if (workspace.ok && workspace.cwdRealpath === existing.cwdRealpath) {
+      return { project: existing, reused: true };
+    }
+  }
+  const project = await ctx.projectStore!.addProject(name, requestedPath, options);
+  return { project, reused: false };
+}
+
 /** 注册一个管理员指定的本地项目路径。 */
 async function handleProjectAdd(parts: string[], ctx: CommandContext): Promise<void> {
   if (parts.length < 2) {
@@ -885,8 +1611,50 @@ async function handleProjectAdd(parts: string[], ctx: CommandContext): Promise<v
   }
   const name = parts.shift()!;
   const requestedPath = parts.join(' ');
-  const project = await ctx.projectStore!.addProject(name, expandTilde(requestedPath));
-  await reply(ctx, `✓ 已登记项目「${project.name}」：\`${project.cwdRealpath}\``);
+  const { project, reused } = await registerOrReuseProject(
+    ctx,
+    name,
+    expandTilde(requestedPath),
+  );
+  await reply(
+    ctx,
+    `${reused ? '✓ 项目已登记' : '✓ 已登记项目'}「${project.name}」：\`${project.cwdRealpath}\`\n` +
+      `可执行 \`/project open ${project.name}\` 创建并绑定项目群；已有群可进群执行 \`/project bind ${project.name}\`。`,
+  );
+}
+
+/**
+ * 删除项目及其目录内容。
+ *
+ * 第一次执行只展示目标路径和风险提示；必须显式追加 `confirm`
+ * 才会真正递归删除，避免群里误触。
+ */
+async function handleProjectDelete(parts: string[], ctx: CommandContext): Promise<void> {
+  const identifier = parts.shift()?.trim() ?? '';
+  if (!identifier) {
+    await reply(ctx, '用法：`/project delete <名称> confirm`');
+    return;
+  }
+  const project = ctx.projectStore!.findProject(identifier);
+  if (!project) {
+    throw new ProjectStoreError('project-not-found', `未找到已登记项目：${identifier}`);
+  }
+  const confirmed = (parts.shift() ?? '').toLowerCase() === 'confirm';
+  if (!confirmed) {
+    await reply(
+      ctx,
+      `⚠️ 将永久删除项目「${project.name}」及其目录内全部内容：\n\`${project.cwdRealpath}\`\n\n此操作不可恢复。确认请发送：\n\`/project delete ${project.name} confirm\``,
+    );
+    return;
+  }
+
+  // 当前聊天正绑定该项目时，先中断正在跑的任务，避免边删边写。
+  const binding = ctx.projectStore!.bindingFor(ctx.scope);
+  if (binding?.projectId === project.id) {
+    ctx.activeRuns.interrupt(ctx.scope);
+  }
+  const deleted = await ctx.projectStore!.deleteProject(project.id, { deleteFiles: true });
+  await reply(ctx, `✓ 已删除项目「${deleted.name}」及目录内容：\`${deleted.cwdRealpath}\``);
 }
 
 /** 将项目注册表转换为简洁的管理员列表。 */
@@ -1053,9 +1821,19 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
     return applyResume(rest, ctx);
   }
 
-  // Default: list recent sessions
-  const n = Number.parseInt(sub, 10);
+  // `/resume all [N]` 跨目录列出 Codex 全部 thread；`here` 只列当前目录。
+  // 私聊默认 all，让飞书里可以直接接上 Codex Desktop / CLI 的会话。
+  const wantsHere = sub === 'here';
+  const wantsAll = sub === 'all' || (!wantsHere && !ctx.projectRoute);
+  const limitToken = sub === 'all' || wantsHere ? parts[1] : sub;
+  const n = Number.parseInt(limitToken ?? '', 10);
   const limit = Number.isFinite(n) && n > 0 && n <= 20 ? n : 5;
+  const canSwitchCwd = canRunAdminCommand(
+    ctx.controls.profileConfig,
+    ctx.controls,
+    ctx.msg.senderId,
+  ).ok;
+  const allCwds = wantsAll && !ctx.projectRoute && canSwitchCwd;
 
   const cwd = selectedResumeCwd(ctx);
   if (!cwd) {
@@ -1078,29 +1856,53 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
       ctx.projectRoute && ctx.projectStore
         ? ctx.projectStore.roleThread(ctx.projectRoute.project.id, ctx.projectRoute.role)?.threadId
         : undefined;
-    const history =
-      identity && !ctx.projectRoute ? await listCodexResumeHistory(ctx, cwd, limit) : [];
+    const currentThreadId = ctx.projectRoute ? projectThreadId : entry?.threadId;
+    const history = identity
+      ? await listCodexResumeHistory(ctx, cwd, limit, { allCwds })
+      : [];
+    if (history.length > 0 && identity) {
+      const entries = await Promise.all(history.map(async (thread) => {
+        // 跨目录恢复前先验证 thread 原目录；失败时只展示路径，不切换 cwd。
+        let threadCwdRealpath: string | undefined;
+        if (allCwds) {
+          const workspace = await resolveWorkingDirectory(thread.cwd);
+          if (workspace.ok) threadCwdRealpath = workspace.cwdRealpath;
+        }
+        const nonce = issueResumeCandidate(identity, {
+          threadId: thread.threadId,
+          ...(threadCwdRealpath && threadCwdRealpath !== identity.cwdRealpath
+            ? { threadCwdRealpath }
+            : {}),
+        });
+        const cwdLabel = threadCwdRealpath ?? thread.cwd;
+        return {
+          sessionId: nonce,
+          displayId: thread.threadId,
+          preview: thread.name || thread.preview,
+          relTime: formatRelTime(thread.updatedAtMs),
+          detail: allCwds
+            ? `Codex · ${cwdLabel}${threadCwdRealpath ? '' : '（目录不可用）'}`
+            : `Codex · ${thread.source}`,
+          current: thread.threadId === currentThreadId,
+        };
+      }));
+      const hint = ctx.projectRoute
+        ? '当前项目只显示该目录下的 Codex 会话。'
+        : allCwds
+          ? '跨目录显示 Codex 全部会话；发送 `/resume here` 只看当前目录。'
+          : wantsAll && !canSwitchCwd
+            ? '跨目录恢复仅限管理员；当前只显示此 cwd。'
+            : '发送 `/resume all` 可查看其他目录的 Codex 会话。';
+      const card = resumeCard(cwd, entries, { allCwds, hint });
+      await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
+      return;
+    }
     if (ctx.projectRoute && identity && projectThreadId) {
       const nonce = issueResumeCandidate(identity, { threadId: projectThreadId });
       await reply(
         ctx,
         `当前 \`${ctx.projectRoute.role}\` 角色 thread 可恢复。\n使用 \`/resume use ${nonce}\` 恢复（10 分钟内有效）。`,
       );
-      return;
-    }
-    if (history.length > 0 && identity) {
-      const entries = history.map((thread) => {
-        const nonce = issueResumeCandidate(identity, { threadId: thread.threadId });
-        return {
-          sessionId: nonce,
-          preview: thread.name || thread.preview,
-          relTime: formatRelTime(thread.updatedAtMs),
-          detail: `Codex · ${thread.source}`,
-          current: thread.threadId === entry?.threadId,
-        };
-      });
-      const card = resumeCard(cwd, entries);
-      await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
       return;
     }
     if (entry?.threadId && identity) {
@@ -1111,7 +1913,10 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
       );
       return;
     }
-    const card = resumeCard(cwd, []);
+    const hint = allCwds
+      ? '跨目录显示 Codex 全部会话；发送 `/resume here` 只看当前目录。'
+      : '发送 `/resume all` 可查看其他目录的 Codex 会话。';
+    const card = resumeCard(cwd, [], { allCwds, hint });
     await ctx.channel.send(ctx.msg.chatId, { card }, commandReplyOptions(ctx));
     return;
   }
@@ -1140,6 +1945,36 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
     if (resolved) {
       ctx.activeRuns.interrupt(ctx.scope);
       if (ctx.sessionCatalogIdentity.agentId === 'codex') {
+        let identity = ctx.sessionCatalogIdentity;
+        let switchedCwd: string | undefined;
+        const targetCwd = resolved.threadCwdRealpath;
+        if (targetCwd && targetCwd !== identity.cwdRealpath && !ctx.projectRoute) {
+          if (
+            !canRunAdminCommand(
+              ctx.controls.profileConfig,
+              ctx.controls,
+              ctx.msg.senderId,
+            ).ok
+          ) {
+            await reply(ctx, '跨目录恢复仅限管理员。');
+            return;
+          }
+          const workspace = await resolveWorkingDirectory(targetCwd);
+          if (!workspace.ok) {
+            await reply(ctx, `无法恢复该 Codex 会话：${workspace.userVisible}`);
+            return;
+          }
+          const nextIdentity = await sessionIdentityForCwd(ctx, workspace.cwdRealpath);
+          if (!nextIdentity) {
+            await reply(ctx, '当前权限策略不允许切换到该会话目录。');
+            return;
+          }
+          // 切换 cwd 后，后续消息必须落在新目录的 catalog 身份上，
+          // 否则下一次运行会找不到刚恢复的 thread。
+          ctx.workspaces.setCwd(ctx.scope, workspace.cwdRealpath);
+          identity = nextIdentity;
+          switchedCwd = workspace.cwdRealpath;
+        }
         if (ctx.projectRoute && ctx.projectStore && resolved.threadId) {
           ctx.projectStore.setRoleThread(
             ctx.projectRoute.project.id,
@@ -1148,12 +1983,16 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
           );
         }
         ctx.sessionCatalog.upsertActive({
-          scopeId: ctx.sessionCatalogIdentity.scopeId,
-          agentId: 'codex',
-          cwdRealpath: ctx.sessionCatalogIdentity.cwdRealpath,
-          policyFingerprint: ctx.sessionCatalogIdentity.policyFingerprint,
+          ...identity,
           threadId: resolved.threadId!,
         });
+        await reply(
+          ctx,
+          switchedCwd
+            ? `✓ 已恢复 Codex 会话，cwd 已切换到 \`${switchedCwd}\`。请继续发送下一条消息。`
+            : RESUME_APPLIED_REPLY,
+        );
+        return;
       } else {
         ctx.sessionCatalog.upsertActive({
           scopeId: ctx.sessionCatalogIdentity.scopeId,
@@ -1199,9 +2038,73 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
   await reply(ctx, RESUME_APPLIED_REPLY);
 }
 
+/**
+ * 按指定 cwd 重新计算当前聊天的 session catalog 身份。
+ *
+ * 跨目录恢复会先切换聊天 cwd；catalog key 和权限指纹都包含 cwd，
+ * 因此必须用新目录重新跑一次权限策略，不能复用旧身份。
+ */
+async function sessionIdentityForCwd(
+  ctx: CommandContext,
+  cwd: string,
+): Promise<SessionCatalogIdentity | undefined> {
+  const workspace = await resolveWorkingDirectory(cwd);
+  if (!workspace.ok) return undefined;
+  const access =
+    ctx.chatMode === 'p2p'
+      ? canUseDm(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId)
+      : canUseGroup(
+          ctx.controls.profileConfig,
+          ctx.controls,
+          ctx.msg.chatId,
+          ctx.msg.senderId,
+        );
+  if (!access.ok) return undefined;
+  const capability =
+    ctx.controls.profileConfig.agentKind === 'codex'
+      ? codexCapability(ctx.controls.profileConfig)
+      : claudeCapability(ctx.controls.profileConfig);
+  const policy = evaluateRunPolicy({
+    scope: {
+      source: 'im',
+      chatId: ctx.msg.chatId,
+      actorId: ctx.msg.senderId,
+      ...(ctx.chatMode === 'topic' && ctx.msg.threadId
+        ? { threadId: ctx.msg.threadId }
+        : {}),
+    },
+    attachments: [],
+    prompt: '',
+    requestedCwd: cwd,
+    cwdRealpath: workspace.cwdRealpath,
+    access,
+    capability,
+    profileConfig: ctx.controls.profileConfig,
+    now: Date.now(),
+    codexHome: ctx.controls.profileConfig.codex?.codexHome,
+    inheritCodexHome: ctx.controls.profileConfig.codex?.inheritCodexHome,
+    ...(ctx.projectRoute
+      ? {
+          projectRole: ctx.projectRoute.role,
+          projectId: ctx.projectRoute.project.id,
+          projectImplementerWrite: ctx.projectRoute.project.implementerWrite,
+        }
+      : {}),
+  });
+  if (!policy.ok) return undefined;
+  return {
+    scopeId: ctx.scope,
+    agentId: capability.agentId,
+    cwdRealpath: workspace.cwdRealpath,
+    policyFingerprint: policy.policyFingerprint,
+  };
+}
+
 function issueResumeCandidate(
   identity: SessionCatalogIdentity,
-  target: { sessionId: string } | { threadId: string },
+  target:
+    | { sessionId: string }
+    | { threadId: string; threadCwdRealpath?: string },
 ): string {
   pruneResumeCandidates();
   let nonce = randomUUID().slice(0, 12);
@@ -1257,6 +2160,7 @@ async function listCodexResumeHistory(
   ctx: CommandContext,
   cwd: string,
   limit: number,
+  options: { allCwds?: boolean } = {},
 ): Promise<CodexThreadHistoryEntry[]> {
   const codex = ctx.controls.profileConfig.codex;
   const binary = codex?.binaryPath;
@@ -1266,7 +2170,7 @@ async function listCodexResumeHistory(
   try {
     return await provider({
       binary,
-      cwd,
+      ...(options.allCwds ? {} : { cwd }),
       limit,
       profileStateDir: commandProfilePaths(ctx).profileDir,
       ...(codex.codexHome ? { codexHome: codex.codexHome } : {}),
@@ -1468,10 +2372,38 @@ async function showCodexModelCard(
   models: NativeModelSummary[],
   notice?: string,
 ): Promise<void> {
+  // 飞书表单提交后会短暂锁住卡片；立即更新可能被客户端回滚。
+  if (ctx.fromCardAction && ctx.formValue !== undefined) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+  }
   const savedModel = getCodexThreadModel(ctx);
+  const threadEffort = getCodexThreadReasoningEffort(ctx);
+  const hasThread = Boolean(currentCodexThread(ctx));
+  const cwd = effectiveWorkspaceCwd(ctx);
+  const workspace = cwd ? await resolveWorkingDirectory(cwd) : undefined;
+  const directoryDefault = workspace?.ok
+    ? ctx.sessionCatalog?.getDirectoryModelSelection(workspace.cwdRealpath)
+    : undefined;
+  const concreteDirectoryDefault =
+    directoryDefault && !('followGlobal' in directoryDefault)
+      ? directoryDefault
+      : undefined;
+  const globalDefault = ctx.sessionCatalog?.getLastModelSelection();
+  const profileModel = resolveModelArg(
+    ctx.controls.profileConfig.agentKind,
+    ctx.controls.profileConfig.preferences.model,
+  );
+  const fallbackSelection = concreteDirectoryDefault ?? globalDefault;
+  // thread 还没建立时展示“上一次 /model 的选择”，让用户知道下一条任务
+  // 实际会用哪个模型；已有 thread 则展示当前 thread 或 profile 的设置。
   const selectedModel =
-    savedModel ??
-    normalizeModelSelection('codex', ctx.controls.profileConfig.preferences.model);
+    savedModel !== undefined
+      ? savedModel
+      : hasThread
+        ? profileModel ?? DEFAULT_MODEL
+        : fallbackSelection
+          ? fallbackSelection.model ?? DEFAULT_MODEL
+          : profileModel ?? DEFAULT_MODEL;
   const currentNativeModel = models.find((model) =>
     selectedModel === DEFAULT_MODEL
       ? model.isDefault
@@ -1479,14 +2411,26 @@ async function showCodexModelCard(
   );
   const currentModel = currentNativeModel?.id ?? selectedModel;
   const currentReasoningEffort =
-    getCodexThreadReasoningEffort(ctx) ??
+    threadEffort ??
+    (!hasThread ? fallbackSelection?.reasoningEffort ?? undefined : undefined) ??
     currentNativeModel?.defaultReasoningEffort ??
     '模型默认';
+  const globalDefaultLabel = globalDefault
+    ? formatModelSelectionLabel(globalDefault, models)
+    : profileModel
+      ? `${profileModel} · 模型默认`
+      : '未设置（Codex 默认）';
+  const directoryDefaultLabel =
+    !directoryDefault || 'followGlobal' in directoryDefault
+      ? '跟随全局'
+      : formatModelSelectionLabel(directoryDefault, models);
   const card = codexModelCard({
     models,
     currentModel,
     currentReasoningEffort,
-    canSwitch: Boolean(currentCodexThread(ctx)),
+    globalDefaultLabel,
+    directoryDefaultLabel,
+    initialScope: hasThread ? 'thread' : 'directory',
     ...(notice ? { notice } : {}),
   });
 
@@ -1504,8 +2448,33 @@ async function showCodexModelCard(
   } catch (err) {
     log.fail('command', err, { step: 'model-card-send' });
     reportMetric('command_fail', 1, { step: 'model-card-send' });
-    await reply(ctx, notice ?? '模型卡片发送失败，请稍后重试。');
+    // 卡片实体创建失败时退化为文字列表，保证 /model 至少能看到可选模型。
+    await reply(ctx, formatCodexModelFallback(models, notice));
   }
+}
+
+/** 将 Codex 模型目录渲染为纯文本，作为卡片发送失败时的兜底。 */
+function formatCodexModelFallback(
+  models: NativeModelSummary[],
+  notice?: string,
+): string {
+  const visible = models.filter((model) => !model.hidden);
+  const lines = [notice ?? '模型卡片发送失败，已改为文字列表：', ''];
+  if (visible.length === 0) {
+    lines.push('Codex 当前没有返回可选择的模型。');
+    return lines.join('\n');
+  }
+  visible.forEach((model, index) => {
+    const efforts = (model.supportedReasoningEfforts ?? []).map(
+      (effort) => `\`${effort.reasoningEffort}\``,
+    );
+    lines.push(
+      `${index + 1}. **${model.displayName ?? model.id}**（\`${model.id}\`）${model.isDefault ? ' · 默认' : ''}`,
+    );
+    lines.push(`   强度：${efforts.length > 0 ? efforts.join('、') : '模型默认'}`);
+  });
+  lines.push('', '切换：`/model <模型 ID> <推理强度>`；恢复默认：`/model default`');
+  return lines.join('\n');
 }
 
 /** 将 Codex goal 格式化为适合飞书消息的文本。 */
@@ -2564,10 +3533,14 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
   // tidy (resolveModelArg treats both the same way).
   const agentKind = ctx.controls.profileConfig.agentKind;
   const rawModel = String(fv.model ?? '').trim();
+  const previousModelSelection = normalizeModelSelection(
+    agentKind,
+    ctx.controls.cfg.preferences?.model,
+  );
   const modelValid = rawModel !== '' && supportedModels(agentKind).some((m) => m.value === rawModel);
   const modelSelection = modelValid
     ? rawModel
-    : normalizeModelSelection(agentKind, ctx.controls.cfg.preferences?.model);
+    : previousModelSelection;
   const model = modelSelection === DEFAULT_MODEL ? undefined : modelSelection;
   const rawCotMessages = String(fv.cot_messages ?? '').trim();
   const cotMessages =
@@ -2750,6 +3723,14 @@ async function submitConfig(ctx: CommandContext): Promise<void> {
       allowedChatsCount: access.allowedChats.length,
       adminsCount: access.admins.length,
     });
+    // /config 的模型选择和 /model 共用同一份“上次选择”，避免之后新建
+    // 会话时被更早的 /model 记忆覆盖。
+    if (agentKind === 'codex' && modelSelection !== previousModelSelection) {
+      ctx.sessionCatalog?.setLastModelSelection({
+        model: modelSelection === DEFAULT_MODEL ? null : modelSelection,
+        reasoningEffort: null,
+      });
+    }
     await waitForSettle();
     await showResultCardInPlace(
       ctx,

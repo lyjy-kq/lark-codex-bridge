@@ -505,7 +505,7 @@ describe('markdown stream startup failures', () => {
     expect(cardTextFields(card).every((content) => content.length <= maxOutputChars)).toBe(true);
   });
 
-  it('limits long tool output after card markdown formatting', async () => {
+  it('keeps tool output out of streaming cards', async () => {
     const maxOutputChars = 1_024;
     const progressCards: unknown[] = [];
     const h = await createHarness({
@@ -544,8 +544,7 @@ describe('markdown stream startup failures', () => {
     await waitFor(() => h.channel.sent.length === 1);
 
     const toolText = cardTextFields(progressCards).filter((content) => content.includes('O'));
-    expect(toolText.length).toBeGreaterThan(0);
-    expect(toolText.every((content) => content.length <= maxOutputChars)).toBe(true);
+    expect(toolText).toHaveLength(0);
   });
 });
 

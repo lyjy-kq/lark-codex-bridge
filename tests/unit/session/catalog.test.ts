@@ -190,6 +190,21 @@ describe('agent-aware session catalog', () => {
     await catalog.flush();
   });
 
+  /** 最近一次 /model 选择需要在重启后仍然可用。 */
+  it('persists the last model selection across reloads', async () => {
+    const file = await path();
+    const catalog = new SessionCatalog(file);
+    catalog.setLastModelSelection({ model: 'gpt-live', reasoningEffort: 'high' });
+    await catalog.flush();
+
+    const restored = new SessionCatalog(file);
+    await restored.load();
+    expect(restored.getLastModelSelection()).toEqual({
+      model: 'gpt-live',
+      reasoningEffort: 'high',
+    });
+  });
+
   it('garbage-collects old archived entries, per-scope overflow, and profile overflow', async () => {
     const catalog = new SessionCatalog(await path());
     await catalog.replaceForTest([

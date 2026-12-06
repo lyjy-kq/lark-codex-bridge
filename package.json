@@ -1,6 +1,6 @@
 {
   "name": "lark-channel-bridge",
-  "version": "0.7.1",
+  "version": "0.7.4",
   "description": "Bridge Feishu/Lark messenger with local CLI coding agents",
   "type": "module",
   "main": "desktop-tray/main.cjs",
@@ -36,8 +36,13 @@
   ],
   "scripts": {
     "dev": "tsup --watch",
+    "dev:bridge": "node scripts/dev-live.mjs",
+    "dev:live": "node scripts/dev-live.mjs",
+    "dev:clean": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-clean.ps1",
     "build:web": "vite build web",
     "build:core": "pnpm build:web && tsup",
+    "build:dir": "pnpm build:core && pnpm build:tray:icon && pnpm build:tray:bridge && pnpm build:tray:renderer && electron-builder --win --dir --config desktop-tray/electron-builder.yml",
+    "build:fast": "pnpm build:core && pnpm build:tray:icon && pnpm build:tray:bridge && pnpm build:tray:renderer && electron-builder --win --config desktop-tray/electron-builder.yml --config.portable.useZip=true",
     "build:tray:icon": "powershell -NoProfile -ExecutionPolicy Bypass -File desktop-tray/scripts/make-tray-icon.ps1",
     "build:tray:bridge": "node desktop-tray/scripts/build-tray-bridge.mjs",
     "build:tray:renderer": "vite build --config desktop-tray/vite.renderer.config.ts",

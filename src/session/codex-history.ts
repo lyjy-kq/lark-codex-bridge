@@ -1,3 +1,5 @@
+import { createReadStream } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { join } from 'node:path';
@@ -30,7 +32,8 @@ export interface CodexThreadHistoryEntry {
 
 export interface ListCodexThreadHistoryOptions {
   binary: string;
-  cwd: string;
+  /** 可选目录过滤；省略时列出所有目录下的 Codex thread。 */
+  cwd?: string;
   limit: number;
   profileStateDir: string;
   codexHome?: string;
@@ -38,6 +41,110 @@ export interface ListCodexThreadHistoryOptions {
   timeoutMs?: number;
   sourceKinds?: readonly CodexThreadSourceKind[];
   useStateDbOnly?: boolean;
+}
+
+/** Codex thread 中一条可用于恢复上下文的对话消息。 */
+export interface CodexTranscriptMessage {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+/**
+ * 读取一个 Codex thread 最近 N 条用户/助手消息。
+ *
+ * 用途：thread writer lock 冲突后，用旧 thread 的最近对话给新 thread 做
+ * 上下文。只读 rollout JSONL，不会修改 Codex 自己的状态。
+ */
+export async function readRecentCodexThreadMessages(options: {
+  codexHome: string;
+  threadId: string;
+  limit: number;
+  maxCharsPerMessage?: number;
+}): Promise<CodexTranscriptMessage[]> {
+  const rollout = await findCodexRolloutFile(
+    join(options.codexHome, 'sessions'),
+    options.threadId,
+  );
+  if (!rollout) return [];
+
+  const limit = Math.max(1, Math.floor(options.limit));
+  const maxChars = options.maxCharsPerMessage ?? 4_000;
+  const messages: CodexTranscriptMessage[] = [];
+  const stream = createReadStream(rollout, { encoding: 'utf8' });
+  const rl = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of rl) {
+      const parsed = parseTranscriptLine(line, maxChars);
+      if (!parsed) continue;
+      messages.push(parsed);
+      if (messages.length > limit) messages.shift();
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+  return messages;
+}
+
+/**
+ * 在 `sessions/YYYY/MM/DD/` 下按 threadId 查找 rollout 文件。
+ *
+ * 目录层级固定为三层，避免无界递归扫描整个 Codex home。
+ */
+async function findCodexRolloutFile(
+  sessionsRoot: string,
+  threadId: string,
+): Promise<string | undefined> {
+  const years = await readdir(sessionsRoot, { withFileTypes: true }).catch(() => []);
+  for (const year of years.filter((entry) => entry.isDirectory())) {
+    const yearDir = join(sessionsRoot, year.name);
+    const months = await readdir(yearDir, { withFileTypes: true }).catch(() => []);
+    for (const month of months.filter((entry) => entry.isDirectory())) {
+      const monthDir = join(yearDir, month.name);
+      const days = await readdir(monthDir, { withFileTypes: true }).catch(() => []);
+      for (const day of days.filter((entry) => entry.isDirectory())) {
+        const dayDir = join(monthDir, day.name);
+        const files = await readdir(dayDir, { withFileTypes: true }).catch(() => []);
+        const match = files.find(
+          (entry) => entry.isFile() && entry.name.includes(threadId),
+        );
+        if (match) return join(dayDir, match.name);
+      }
+    }
+  }
+  return undefined;
+}
+
+/** 从 rollout JSONL 中提取一条用户/助手消息。 */
+function parseTranscriptLine(
+  line: string,
+  maxChars: number,
+): CodexTranscriptMessage | undefined {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.includes('"response_item"')) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  const record = recordValue(parsed);
+  if (!record || record.type !== 'response_item') return undefined;
+  const payload = recordValue(record.payload);
+  if (!payload || payload.type !== 'message') return undefined;
+  const role = payload.role === 'user' || payload.role === 'assistant' ? payload.role : undefined;
+  if (!role || !Array.isArray(payload.content)) return undefined;
+
+  const text = payload.content
+    .map((item) => {
+      const block = recordValue(item);
+      return typeof block?.text === 'string' ? block.text : '';
+    })
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+  if (!text) return undefined;
+  return { role, text: text.slice(0, maxChars) };
 }
 
 export type CodexHistoryErrorCode =
@@ -208,7 +315,8 @@ function listRequest(options: ListCodexThreadHistoryOptions) {
       sortKey: 'updated_at',
       sortDirection: 'desc',
       archived: false,
-      cwd: options.cwd,
+      // 不传 cwd 时 app-server 返回跨目录全量结果，对应 `codex resume --all`。
+      ...(options.cwd ? { cwd: options.cwd } : {}),
       useStateDbOnly: options.useStateDbOnly ?? true,
       sourceKinds: [...(options.sourceKinds ?? DEFAULT_SOURCE_KINDS)],
     },

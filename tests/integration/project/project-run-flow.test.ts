@@ -134,6 +134,94 @@ describe('project run flow', () => {
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
     });
   });
+
+  /** 新项目还没有角色 thread 时，应继承上一次 /model 的选择。 */
+  it('inherits the last model selection for a fresh project thread', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'bridge-project-model-'));
+    const projectPath = join(root, 'project');
+    await mkdir(projectPath, { recursive: true });
+
+    const projectStore = new ProjectStore(join(root, 'projects.json'), { allowedRoots: [root] });
+    await projectStore.addProject('demo', projectPath);
+    const route = projectStore.bindScope('chat-new', 'demo', 'implementer');
+
+    const profileConfig = createDefaultProfileConfig({
+      agentKind: 'codex',
+      accounts: {
+        app: { id: 'cli_test', secret: '${APP_SECRET}', tenant: 'feishu' },
+      },
+      codex: { binaryPath: 'codex' },
+    });
+    const agent = new FakeAgentAdapter({
+      id: 'codex',
+      displayName: 'Codex',
+      events: [[{ type: 'done', terminationReason: 'normal' }]],
+    });
+    const catalog = new SessionCatalog(join(root, 'catalog.json'));
+    catalog.setLastModelSelection({ model: 'gpt-live', reasoningEffort: 'high' });
+    const sessions = new SessionStore(join(root, 'sessions.json'));
+    const workspaces = new WorkspaceStore(join(root, 'workspaces.json'));
+    const executor = new RunExecutor({
+      agent,
+      pool: new ProcessPool(() => 2),
+      activeRuns: new ActiveRuns(),
+      createRunId: () => 'run-project-model',
+      now: () => 1000,
+    });
+
+    const result = await startRunFlow({
+      scopeId: 'chat-new',
+      scope: { source: 'im', chatId: 'chat-new', actorId: 'user-a' },
+      prompt: 'start a new project',
+      attachments: [],
+      access: { ok: true, reason: 'allowed-user' },
+      capability: codexCapability(profileConfig),
+      profileConfig,
+      sessions,
+      sessionCatalog: catalog,
+      workspaces,
+      executor,
+      projectRoute: route,
+      projectStore,
+      now: 1000,
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      cwdRealpath: projectPath,
+      model: 'gpt-live',
+      reasoningEffort: 'high',
+    });
+    expect(agent.runOptions[0]).toMatchObject({
+      model: 'gpt-live',
+      reasoningEffort: 'high',
+    });
+    if (!result.ok) throw new Error('expected project run');
+    recordRunSessionEvent({
+      scopeId: 'chat-new',
+      sessions,
+      sessionCatalog: catalog,
+      capability: codexCapability(profileConfig),
+      policy: result.policy,
+      event: { type: 'system', threadId: 'thread-new' },
+      projectRoute: route,
+      projectStore,
+      ...(result.model !== undefined ? { model: result.model } : {}),
+      ...(result.reasoningEffort !== undefined
+        ? { reasoningEffort: result.reasoningEffort }
+        : {}),
+    });
+    expect(projectStore.roleThread(projectStore.findProject('demo')!.id, 'implementer')).toMatchObject({
+      threadId: 'thread-new',
+      model: 'gpt-live',
+      reasoningEffort: 'high',
+    });
+
+    cleanups.push(async () => {
+      await Promise.all([sessions.flush(), catalog.flush(), workspaces.flush(), projectStore.flush()]);
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
+    });
+  });
 });
 
 /** 消费 fake agent 事件直到运行结束。 */

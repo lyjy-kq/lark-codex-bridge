@@ -58,7 +58,10 @@ describe('Codex native commands', () => {
     expect(lastCard(harness.channel)).toContain('当前模型');
     expect(lastCard(harness.channel)).toContain('当前推理强度');
     expect(lastCard(harness.channel)).toContain('medium');
-    expect(lastCard(harness.channel)).toContain('gpt-live high');
+    expect(lastCard(harness.channel)).toContain('"name":"model"');
+    expect(lastCard(harness.channel)).toContain('"name":"reasoning_effort"');
+    expect(lastCard(harness.channel)).toContain('"value":"gpt-live"');
+    expect(lastCard(harness.channel)).toContain('"value":"high"');
 
     await expect(harness.run('/model gpt-live high')).resolves.toBe(true);
     expect(lastMarkdown(harness.channel)).toContain('设置已更新');
@@ -197,6 +200,14 @@ describe('Codex native commands', () => {
     expect(help).toContain('/clear');
     expect(help).toContain('/project');
     expect(help).toContain('/role planner');
+  });
+
+  /** `/file` 是 `/files` 的单数别名，避免用户自然输入落到 agent 提示词里。 */
+  it('treats /file as an alias for the file browser', async () => {
+    const harness = await createHarness();
+
+    await expect(harness.run('/file')).resolves.toBe(true);
+    expect(lastCard(harness.channel)).toContain('文件浏览器');
   });
 });
 

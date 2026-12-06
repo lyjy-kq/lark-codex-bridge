@@ -7,8 +7,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { isAbsolute, relative, sep, join } from 'node:path';
+import { readFile, rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, relative, sep, join, parse, resolve } from 'node:path';
 import { paths } from '../config/paths';
 import { log } from '../core/logger';
 import { resolveWorkingDirectory } from '../policy/workspace';
@@ -61,7 +62,9 @@ export class ProjectStoreError extends Error {
     | 'duplicate-path'
     | 'project-not-found'
     | 'project-disabled'
-    | 'role-not-supported';
+    | 'role-not-supported'
+    | 'unsafe-delete-path'
+    | 'delete-failed';
 
   /** 创建一个项目注册错误。 */
   constructor(code: ProjectStoreError['code'], message: string) {
@@ -140,7 +143,10 @@ export class ProjectStore {
     const normalizedName = normalizeProjectName(name);
     const existingName = this.findProject(normalizedName);
     if (existingName) {
-      throw new ProjectStoreError('duplicate-name', `项目名称已存在：${normalizedName}`);
+      throw new ProjectStoreError(
+        'duplicate-name',
+        `项目名称已存在：${normalizedName}（已登记目录：${existingName.cwdRealpath}）`,
+      );
     }
 
     const workspace = await resolveWorkingDirectory(requestedCwd);
@@ -173,6 +179,54 @@ export class ProjectStore {
     };
     this.data.projects[project.id] = project;
     this.schedulePersist();
+    return { ...project };
+  }
+
+  /**
+   * 删除项目登记；可选递归删除项目目录内容。
+   *
+   * 这是不可恢复操作，调用方必须先完成显式确认。删除前会重新校验
+   * realpath、白名单范围和受保护目录，避免误删 Home、系统目录或
+   * 当前 bridge 工作目录的父目录。
+   */
+  async deleteProject(
+    identifier: string,
+    options: { deleteFiles?: boolean } = {},
+  ): Promise<ProjectRecord> {
+    const project = this.requireProject(identifier);
+
+    if (options.deleteFiles) {
+      const workspace = await resolveWorkingDirectory(project.cwdRealpath);
+      if (!workspace.ok || workspace.cwdRealpath !== project.cwdRealpath) {
+        throw new ProjectStoreError(
+          'invalid-path',
+          `项目路径已失效或换址，拒绝删除：${project.cwdRealpath}`,
+        );
+      }
+      if (!(await this.isPathAllowed(workspace.cwdRealpath))) {
+        throw new ProjectStoreError(
+          'path-not-allowlisted',
+          `项目路径不在本地白名单内，拒绝删除：${workspace.cwdRealpath}`,
+        );
+      }
+      assertSafeDeleteTarget(workspace.cwdRealpath);
+      try {
+        await rm(workspace.cwdRealpath, { recursive: true, force: true });
+      } catch (err) {
+        throw new ProjectStoreError(
+          'delete-failed',
+          `删除项目目录失败：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    delete this.data.projects[project.id];
+    for (const [scopeId, binding] of Object.entries(this.data.bindings)) {
+      if (binding.projectId === project.id) delete this.data.bindings[scopeId];
+    }
+    delete this.data.roleThreads[project.id];
+    this.schedulePersist();
+    await this.flush();
     return { ...project };
   }
 
@@ -547,6 +601,37 @@ function normalizeProjectName(name: string): string {
 function isPathWithin(root: string, target: string): boolean {
   const value = relative(root, target);
   return value === '' || (value !== '..' && !value.startsWith(`..${sep}`) && !isAbsolute(value));
+}
+
+/** 删除项目目录前的最后一道安全闸：禁止覆盖 Home、系统目录和 bridge 自身。 */
+function assertSafeDeleteTarget(realPath: string): void {
+  const home = resolve(homedir());
+  const protectedPaths = [
+    home,
+    resolve(dirname(home)),
+    resolve(paths.rootDir),
+    resolve(process.cwd()),
+    ...(process.env.SystemRoot ? [resolve(process.env.SystemRoot)] : []),
+    ...(process.env.ProgramFiles ? [resolve(process.env.ProgramFiles)] : []),
+    ...(process.env['ProgramFiles(x86)'] ? [resolve(process.env['ProgramFiles(x86)'])] : []),
+    ...(process.env.ProgramData ? [resolve(process.env.ProgramData)] : []),
+  ];
+  for (const protectedPath of protectedPaths) {
+    if (isPathWithin(realPath, protectedPath)) {
+      throw new ProjectStoreError(
+        'unsafe-delete-path',
+        `拒绝删除包含受保护目录的项目路径：${realPath}`,
+      );
+    }
+  }
+  const root = parse(realPath).root;
+  const depth = relative(root, realPath).split(sep).filter(Boolean).length;
+  if (depth < 3) {
+    throw new ProjectStoreError(
+      'unsafe-delete-path',
+      `项目路径范围过大，拒绝删除：${realPath}`,
+    );
+  }
 }
 
 /** 取得话题 scope 对应的父群 scope。 */

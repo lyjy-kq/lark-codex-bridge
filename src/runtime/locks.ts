@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import * as lockfile from 'proper-lockfile';
 import type { AppPaths } from '../config/app-paths';
@@ -96,6 +96,17 @@ export async function acquireProfileRuntimeLock(
 
 export function runtimeLockMetaFile(target: string): string {
   return `${target}.meta.json`;
+}
+
+/**
+ * 清理一个已经失效的 runtime lock。
+ *
+ * 只应在 meta.pid 确认不存在后调用，避免误删活跃进程的锁。
+ * proper-lockfile 把锁目录命名为 `<target>.lock`。
+ */
+export async function clearStaleRuntimeLock(target: string): Promise<void> {
+  await rm(`${target}.lock`, { recursive: true, force: true });
+  await unlink(runtimeLockMetaFile(target)).catch(() => {});
 }
 
 export async function readRuntimeLockMeta(target: string): Promise<RuntimeLockMeta | undefined> {

@@ -29,6 +29,7 @@ function uniqueName(base: string, existing: string[]): string {
 }
 
 export function OnboardWizard({ onCreated }: { onCreated: (profile: string) => void }) {
+  const [mode, setMode] = useState<"qr" | "manual">("qr");
   const [agentKind, setAgentKind] = useState<AgentKind>("claude");
   const [profileName, setProfileName] = useState("");
   const [botName, setBotName] = useState("");
@@ -36,6 +37,10 @@ export function OnboardWizard({ onCreated }: { onCreated: (profile: string) => v
   const [existing, setExisting] = useState<string[]>([]);
   const [qr, setQr] = useState<{ sessionId: string; qrUrl: string; expireIn: number } | null>(null);
   const [phase, setPhase] = useState<Phase>("loading");
+  const [appId, setAppId] = useState("");
+  const [appSecret, setAppSecret] = useState("");
+  const [tenant, setTenant] = useState<"feishu" | "lark">("feishu");
+  const [saving, setSaving] = useState(false);
 
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
   const scanned = useRef(false);
@@ -113,6 +118,31 @@ export function OnboardWizard({ onCreated }: { onCreated: (profile: string) => v
     }
   }
 
+  // 手动模式：直接填已有应用的 App ID / App Secret，服务端会校验后落盘。
+  async function createManual() {
+    const finalProfile = profileName.trim() || uniqueName(agentKind, existing);
+    if (!appId.trim() || !appSecret.trim()) {
+      toast.error("请填写 App ID 和 App Secret");
+      return;
+    }
+    setSaving(true);
+    try {
+      const r = await apiPost<{ profile: string; botName?: string }>("/api/profiles", {
+        agentKind,
+        profile: finalProfile,
+        appId: appId.trim(),
+        appSecret: appSecret.trim(),
+        tenant,
+      });
+      toast.success(`profile「${r.profile}」已创建${r.botName ? `：${r.botName}` : ""}`);
+      onCreated(r.profile);
+    } catch (e) {
+      toast.error(String((e as Error).message ?? e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   // Auto-render the QR on open.
   useEffect(() => {
     void generate();
@@ -161,29 +191,102 @@ export function OnboardWizard({ onCreated }: { onCreated: (profile: string) => v
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col items-center gap-3 py-2">
-        <div className="flex size-[232px] items-center justify-center rounded-lg border bg-white p-4">
-          {qr ? (
-            <QRCodeSVG value={qr.qrUrl} size={200} />
-          ) : (
-            <span className="text-sm text-muted-foreground">
-              {phase === "error" ? "二维码生成失败" : "生成二维码中…"}
-            </span>
+      <div className="grid grid-cols-2 gap-1 rounded-lg border p-1">
+        <Button
+          variant={mode === "qr" ? "secondary" : "ghost"}
+          size="sm"
+          onClick={() => setMode("qr")}
+        >
+          扫码创建
+        </Button>
+        <Button
+          variant={mode === "manual" ? "secondary" : "ghost"}
+          size="sm"
+          onClick={() => setMode("manual")}
+        >
+          手动填写
+        </Button>
+      </div>
+
+      {mode === "qr" ? (
+        <div className="flex flex-col items-center gap-3 py-2">
+          <div className="flex size-[232px] items-center justify-center rounded-lg border bg-white p-4">
+            {qr ? (
+              <QRCodeSVG value={qr.qrUrl} size={200} />
+            ) : (
+              <span className="text-sm text-muted-foreground">
+                {phase === "error" ? "二维码生成失败" : "生成二维码中…"}
+              </span>
+            )}
+          </div>
+          <p className="text-sm text-muted-foreground">
+            {phase === "error" ? "请重试" : "用飞书 App 扫码创建新应用，扫完再填 Profile 名称"}
+          </p>
+          {qr && (
+            <p className="text-xs text-muted-foreground">
+              有效期约 {Math.max(1, Math.round(qr.expireIn / 60))} 分钟 ·{" "}
+              <a href={qr.qrUrl} target="_blank" rel="noreferrer" className="text-primary underline">在浏览器打开</a>
+            </p>
+          )}
+          {(phase === "error" || phase === "waiting") && (
+            <Button variant="outline" size="sm" onClick={generate}>重新生成</Button>
           )}
         </div>
-        <p className="text-sm text-muted-foreground">
-          {phase === "error" ? "请重试" : "用飞书 App 扫码创建新应用，扫完再填 Profile 名称"}
-        </p>
-        {qr && (
-          <p className="text-xs text-muted-foreground">
-            有效期约 {Math.max(1, Math.round(qr.expireIn / 60))} 分钟 ·{" "}
-            <a href={qr.qrUrl} target="_blank" rel="noreferrer" className="text-primary underline">在浏览器打开</a>
-          </p>
-        )}
-        {(phase === "error" || phase === "waiting") && (
-          <Button variant="outline" size="sm" onClick={generate}>重新生成</Button>
-        )}
-      </div>
+      ) : (
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <Label>App ID</Label>
+            <Input
+              value={appId}
+              onChange={(e) => setAppId(e.target.value)}
+              placeholder="cli_xxxxxxxxxxxxxxxx"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>App Secret</Label>
+            <Input
+              type="password"
+              value={appSecret}
+              onChange={(e) => setAppSecret(e.target.value)}
+              placeholder="应用凭证里的 App Secret"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label>租户</Label>
+              <Select value={tenant} onValueChange={(v) => setTenant(v as "feishu" | "lark")}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="feishu">飞书 Feishu</SelectItem>
+                  <SelectItem value="lark">Lark 国际版</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label>AI Agent</Label>
+              <Select value={agentKind} onValueChange={(v) => setAgentKind(v as AgentKind)}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="claude">Claude Code</SelectItem>
+                  <SelectItem value="codex">Codex</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <Label>Profile 名称（可留空）</Label>
+            <Input
+              value={profileName}
+              onChange={(e) => setProfileName(e.target.value)}
+              placeholder={agentKind}
+            />
+          </div>
+          <Button className="w-full" onClick={createManual} disabled={saving}>
+            {saving ? "校验并创建中…" : "校验并创建"}
+          </Button>
+        </div>
+      )}
+
       {detected.length === 0 && (
         <p className="text-center text-xs text-muted-foreground">未检测到已安装的 agent，请确保 claude 或 codex 已安装。</p>
       )}

@@ -1,5 +1,6 @@
 import dns from 'node:dns';
 import os from 'node:os';
+import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import pkg from '../../../package.json';
 import { ClaudeAdapter } from '../../agent/claude/adapter';
@@ -12,7 +13,7 @@ import {
 import type { AgentAdapter } from '../../agent/types';
 import { startChannel, type BridgeChannel } from '../../bot/channel';
 import type { Controls } from '../../commands';
-import type { AppPaths } from '../../config/app-paths';
+import { resolveAppPaths, type AppPaths } from '../../config/app-paths';
 import {
   type AgentKind,
   type ProfileConfig,
@@ -32,6 +33,7 @@ import { promptAndStopActiveBridgeMigrationConflict } from './migrate';
 import { stopProcessEntry, type StopProcessEntryResult } from './ps';
 import {
   cleanupTmpFiles,
+  isAlive,
   register,
   sameAppLiveOthers,
   unregisterSync,
@@ -40,6 +42,7 @@ import {
 } from '../../runtime/registry';
 import {
   acquireAppRuntimeLock,
+  clearStaleRuntimeLock,
   RuntimeLockConflictError,
   withProfileAndAppLocks,
   type AcquiredRuntimeLock,
@@ -172,14 +175,26 @@ async function runClassic(opts: StartOptions): Promise<void> {
  * running control plane and prints its URL instead of launching a duplicate.
  */
 async function runSupervisorConsole(opts: StartOptions): Promise<void> {
-  const runtime = await resolveProfileRuntime({
-    ...opts,
-    allowBootstrap: true,
-    handleActiveBridgeMigrationConflict: migrationConflictHandler,
-  });
-  const cfg = runtime.cfg;
-  const configPath = runtime.configPath;
-  const appPaths = runtime.appPaths;
+  let runtime: Awaited<ReturnType<typeof resolveProfileRuntime>> | undefined;
+  try {
+    runtime = await resolveProfileRuntime({
+      ...opts,
+      allowBootstrap: true,
+      handleActiveBridgeMigrationConflict: migrationConflictHandler,
+    });
+  } catch (err) {
+    // 首次使用、还没安装 agent 或配置损坏时，控制台仍要能起来：
+    // 网页端 onboarding 同时提供扫码和手动填 App ID/Secret 两种方式。
+    console.warn(
+      `⚠️ 进入初始化模式：${err instanceof Error ? err.message : String(err)}`,
+    );
+    log.warn('supervisor', 'bootstrap-required', { err: String(err) });
+  }
+
+  const rootDir = opts.config ? dirname(opts.config) : undefined;
+  const appPaths = runtime?.appPaths ?? resolveAppPaths({ rootDir });
+  const configPath = runtime?.configPath ?? appPaths.configFile;
+  const cfg = runtime?.cfg;
   configureLogger({ logsDir: appPaths.hostLogsDir });
 
   // One supervisor per machine. If one is already running, print its console
@@ -197,8 +212,7 @@ async function runSupervisorConsole(opts: StartOptions): Promise<void> {
 
   await loadTelemetryAdapter({
     version: pkg.version,
-    appId: cfg.accounts.app.id,
-    tenant: cfg.accounts.app.tenant,
+    ...(cfg ? { appId: cfg.accounts.app.id, tenant: cfg.accounts.app.tenant } : {}),
     hostname: os.hostname(),
   });
   await gcOldLogs();
@@ -215,15 +229,19 @@ async function runSupervisorConsole(opts: StartOptions): Promise<void> {
     log.warn('ui', 'server-start-failed', { err: String(err) });
   }
 
-  // Auto-start only the active profile; others start on demand from the console.
-  try {
-    await supervisor.startProfile(appPaths.profile);
-    console.log(`✓ profile「${appPaths.profile}」已上线`);
-  } catch (err) {
-    console.warn(
-      `⚠️ active profile「${appPaths.profile}」启动失败：${err instanceof Error ? err.message : String(err)}`,
-    );
-    log.warn('supervisor', 'active-start-failed', { profile: appPaths.profile, err: String(err) });
+  if (runtime) {
+    // Auto-start only the active profile; others start on demand from the console.
+    try {
+      await supervisor.startProfile(appPaths.profile);
+      console.log(`✓ profile「${appPaths.profile}」已上线`);
+    } catch (err) {
+      console.warn(
+        `⚠️ active profile「${appPaths.profile}」启动失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+      log.warn('supervisor', 'active-start-failed', { profile: appPaths.profile, err: String(err) });
+    }
+  } else {
+    console.log('✓ 初始化控制台已启动：请在网页端完成扫码或手动填写应用凭证');
   }
 
   await parkWithShutdown(supervisor, appPaths, uiServer, hostLock);
@@ -335,6 +353,13 @@ async function handleRuntimeLockConflict(
     console.error(
       `  holder: profile=${err.meta.profile}${app} agent=${err.meta.agentKind} pid=${err.meta.pid} startedAt=${err.meta.startedAt}`,
     );
+    // PID 已经不存在时不要弹交互确认：这是上一次异常退出留下的 stale lock。
+    // 直接清掉锁目录并重试，避免用户看到误导性的“已有进程占用”。
+    if (!isAlive(err.meta.pid)) {
+      console.error('  旧进程已不存在，正在清理失效锁并重试...');
+      await clearStaleRuntimeLock(err.target);
+      return 'retry';
+    }
   } else {
     console.error(`  lock: ${err.target}`);
     return 'unhandled';

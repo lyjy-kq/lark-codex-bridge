@@ -107,7 +107,15 @@ export async function stopProcessEntry(
   entry: Pick<ProcessEntry, 'pid'> & { id?: string },
   timeoutMs = 2000,
 ): Promise<StopProcessEntryResult> {
-  process.kill(entry.pid, 'SIGTERM');
+  // 进程可能已经先一步退出（例如 stale lock 的旧 PID）。此时直接视为
+  // 已停止，让调用方继续重试获取锁，而不是抛 ESRCH 中断启动流程。
+  if (!isAlive(entry.pid)) return 'terminated';
+  try {
+    process.kill(entry.pid, 'SIGTERM');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return 'terminated';
+    throw err;
+  }
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -117,7 +125,12 @@ export async function stopProcessEntry(
     await new Promise((r) => setTimeout(r, 100));
   }
 
-  process.kill(entry.pid, 'SIGKILL');
+  try {
+    process.kill(entry.pid, 'SIGKILL');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return 'terminated';
+    throw err;
+  }
   const forceDeadline = Date.now() + timeoutMs;
   while (Date.now() < forceDeadline) {
     if (!isAlive(entry.pid)) {

@@ -13,7 +13,8 @@ const byMessageId = new Map<string, ManagedEntry>();
 
 export interface ManagedCardSendResult {
   messageId: string;
-  cardId: string;
+  /** CardKit 实体 ID；走 raw-card 降级时为空。 */
+  cardId?: string;
 }
 
 /**
@@ -32,10 +33,29 @@ export async function sendManagedCard(
   card: object,
   opts: { replyTo?: string; replyInThread?: boolean } = {},
 ): Promise<ManagedCardSendResult> {
-  const { cardId } = await channel.createCard(card);
   const sendOpts = opts.replyTo
     ? { replyTo: opts.replyTo, ...(opts.replyInThread ? { replyInThread: true } : {}) }
     : undefined;
+  let cardId: string | undefined;
+  try {
+    ({ cardId } = await channel.createCard(card));
+  } catch (err) {
+    // CardKit 创建失败时降级成普通交互卡片消息：内容仍能展示，只是
+    // 后续按钮更新会走 messageId patch 路径。
+    log.warn('card', 'managed-create-fallback', {
+      err: err instanceof Error ? err.message : String(err),
+      replyTo: opts.replyTo,
+      replyInThread: opts.replyInThread === true,
+    });
+    return sendRawManagedCard(channel, recipientId, card, sendOpts);
+  }
+  if (!cardId) {
+    log.warn('card', 'managed-create-empty-id', {
+      replyTo: opts.replyTo,
+      replyInThread: opts.replyInThread === true,
+    });
+    return sendRawManagedCard(channel, recipientId, card, sendOpts);
+  }
   let messageId: string;
   try {
     ({ messageId } = await channel.send(recipientId, { cardId }, sendOpts));
@@ -51,6 +71,18 @@ export async function sendManagedCard(
   }
   byMessageId.set(messageId, { kind: 'card-id', cardId, sequence: 0 });
   return { messageId, cardId };
+}
+
+/** 发送普通卡消息并登记为 raw-card，用于 CardKit 实体不可用时兜底。 */
+async function sendRawManagedCard(
+  channel: LarkChannel,
+  recipientId: string,
+  card: object,
+  sendOpts: { replyTo: string; replyInThread?: boolean } | undefined,
+): Promise<ManagedCardSendResult> {
+  const { messageId } = await channel.send(recipientId, { card }, sendOpts);
+  byMessageId.set(messageId, { kind: 'raw-card', sequence: 0 });
+  return { messageId };
 }
 
 /**

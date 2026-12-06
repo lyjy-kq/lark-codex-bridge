@@ -41,6 +41,48 @@ export interface SessionCatalogEntry extends SessionCatalogIdentity {
   lastSummary?: string;
 }
 
+/**
+ * 用户设置的全局默认模型。
+ *
+ * 该设置不绑定某个 thread；目录没有自己的默认值时，会回落到这里。
+ * `null` 表示用户明确选择代理默认值。
+ */
+export interface LastModelSelection {
+  /** 最近选择的模型；null 表示显式选择 Codex 默认模型。 */
+  model: string | null;
+  /** 最近选择的推理强度；null 表示跟随所选模型的默认强度。 */
+  reasoningEffort: string | null;
+}
+
+/**
+ * 目录级默认模型。
+ *
+ * - 具体模型：该目录下新 thread 默认使用这份设置
+ * - `{ followGlobal: true }`：该目录跟随全局默认
+ */
+export type DirectoryModelDefault = LastModelSelection | { followGlobal: true };
+
+/** 磁盘上记录最近模型选择时附带的更新时间。 */
+interface StoredLastModelSelection extends LastModelSelection {
+  updatedAt: number;
+}
+
+/** 磁盘上的目录默认模型记录。 */
+interface StoredDirectoryModelDefault {
+  followGlobal?: true;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  updatedAt: number;
+}
+
+/** catalog 文件格式；旧版本直接保存为 SessionCatalogEntry 数组。 */
+interface SessionCatalogFile {
+  version: 1;
+  entries: SessionCatalogEntry[];
+  lastModelSelection?: StoredLastModelSelection;
+  directoryModelDefaults?: Record<string, StoredDirectoryModelDefault>;
+}
+
 export interface UpsertSessionCatalogInput extends SessionCatalogIdentity {
   /** 可选的目录更新时间。 */
   now?: number;
@@ -83,6 +125,10 @@ export function sessionCatalogKey(input: SessionCatalogIdentity): string {
 
 export class SessionCatalog {
   private data = new Map<string, SessionCatalogEntry>();
+  /** 全 profile 共享的全局默认模型。 */
+  private lastModelSelection?: StoredLastModelSelection;
+  /** 按目录 realpath 保存的默认模型。 */
+  private directoryModelDefaults = new Map<string, StoredDirectoryModelDefault>();
   private saving: Promise<void> = Promise.resolve();
   private readonly path: string;
 
@@ -93,20 +139,23 @@ export class SessionCatalog {
   async load(): Promise<void> {
     try {
       const raw = JSON.parse(await readFile(this.path, 'utf8')) as unknown;
-      if (!Array.isArray(raw)) {
-        this.data.clear();
-        return;
-      }
+      const file = normalizeCatalogFile(raw);
       this.data.clear();
-      for (const item of raw) {
+      for (const item of file.entries) {
         const entry = normalizeEntry(item);
         if (!entry) continue;
         this.data.set(entry.key, entry);
       }
+      this.lastModelSelection = normalizeLastModelSelection(file.lastModelSelection);
+      this.directoryModelDefaults = normalizeDirectoryModelDefaults(
+        file.directoryModelDefaults,
+      );
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
       log.fail('session-catalog', err, { step: 'load' });
       this.data.clear();
+      this.lastModelSelection = undefined;
+      this.directoryModelDefaults.clear();
     }
   }
 
@@ -216,6 +265,67 @@ export class SessionCatalog {
   }
 
   /**
+   * 读取用户最近一次通过 `/model` 选择的模型设置。
+   *
+   * 返回副本，避免调用方修改内部状态。
+   */
+  getLastModelSelection(): LastModelSelection | undefined {
+    if (!this.lastModelSelection) return undefined;
+    return {
+      model: this.lastModelSelection.model,
+      reasoningEffort: this.lastModelSelection.reasoningEffort,
+    };
+  }
+
+  /**
+   * 记住本次模型选择，供后续新 thread 继承。
+   *
+   * 只有真正切换过模型或推理强度时才调用；单纯查询 `/model` 不会改变
+   * 这份偏好。
+   */
+  setLastModelSelection(selection: LastModelSelection): void {
+    this.lastModelSelection = {
+      model: selection.model,
+      reasoningEffort: selection.reasoningEffort,
+      updatedAt: Date.now(),
+    };
+    this.schedulePersist();
+  }
+
+  /** 读取指定目录的默认模型。 */
+  getDirectoryModelSelection(cwd: string): DirectoryModelDefault | undefined {
+    const stored = this.directoryModelDefaults.get(cwd);
+    if (!stored) return undefined;
+    if (stored.followGlobal) return { followGlobal: true };
+    return {
+      model: stored.model ?? null,
+      reasoningEffort: stored.reasoningEffort ?? null,
+    };
+  }
+
+  /** 保存指定目录的默认模型；传 `{ followGlobal: true }` 表示跟随全局。 */
+  setDirectoryModelSelection(cwd: string, selection: DirectoryModelDefault): void {
+    this.directoryModelDefaults.set(
+      cwd,
+      'followGlobal' in selection
+        ? { followGlobal: true, updatedAt: Date.now() }
+        : {
+            model: selection.model,
+            reasoningEffort: selection.reasoningEffort,
+            updatedAt: Date.now(),
+          },
+    );
+    this.schedulePersist();
+  }
+
+  /** 删除指定目录的默认模型；删除后该目录回到跟随全局。 */
+  clearDirectoryModelSelection(cwd: string): boolean {
+    const removed = this.directoryModelDefaults.delete(cwd);
+    if (removed) this.schedulePersist();
+    return removed;
+  }
+
+  /**
    * 记录当前活动会话最近一次运行结果，供异常恢复和重启诊断使用。
    *
    * 只更新身份完全匹配的 active 项，避免失败运行创建错误的可恢复会话。
@@ -290,6 +400,8 @@ export class SessionCatalog {
   async replaceForTest(entries: SessionCatalogEntry[]): Promise<void> {
     await this.saving;
     this.data = new Map(entries.map((entry) => [entry.key, { ...entry }]));
+    this.lastModelSelection = undefined;
+    this.directoryModelDefaults.clear();
     await this.persist();
   }
 
@@ -304,7 +416,12 @@ export class SessionCatalog {
   private async persist(): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true });
     const tmp = `${this.path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
-    const payload = `${JSON.stringify(this.entries(), null, 2)}\n`;
+    // 新版文件同时保存 entries 和最近模型选择；load() 仍兼容旧数组格式。
+    const payload = `${JSON.stringify(
+      toCatalogFile(this.entries(), this.lastModelSelection, this.directoryModelDefaults),
+      null,
+      2,
+    )}\n`;
     const fh = await open(tmp, 'w', 0o600);
     try {
       await fh.writeFile(payload, 'utf8');
@@ -324,6 +441,85 @@ export class SessionCatalog {
       // Directory fsync is not available on every platform.
     }
   }
+}
+
+/** 将内存状态转换成稳定的磁盘结构。 */
+function toCatalogFile(
+  entries: SessionCatalogEntry[],
+  lastModelSelection: StoredLastModelSelection | undefined,
+  directoryModelDefaults: Map<string, StoredDirectoryModelDefault>,
+): SessionCatalogFile {
+  return {
+    version: 1,
+    entries,
+    ...(lastModelSelection ? { lastModelSelection } : {}),
+    ...(directoryModelDefaults.size > 0
+      ? { directoryModelDefaults: Object.fromEntries(directoryModelDefaults) }
+      : {}),
+  };
+}
+
+/**
+ * 兼容旧版数组格式，并把任意输入收敛成可安全读取的 catalog 文件。
+ */
+function normalizeCatalogFile(input: unknown): {
+  entries: unknown[];
+  lastModelSelection?: unknown;
+  directoryModelDefaults?: unknown;
+} {
+  if (Array.isArray(input)) return { entries: input };
+  if (!input || typeof input !== 'object') return { entries: [] };
+  const raw = input as Record<string, unknown>;
+  return {
+    entries: Array.isArray(raw.entries) ? raw.entries : [],
+    ...(raw.lastModelSelection !== undefined
+      ? { lastModelSelection: raw.lastModelSelection }
+      : {}),
+    ...(raw.directoryModelDefaults !== undefined
+      ? { directoryModelDefaults: raw.directoryModelDefaults }
+      : {}),
+  };
+}
+
+/** 规范化目录默认模型映射，丢弃无法解释的记录。 */
+function normalizeDirectoryModelDefaults(
+  input: unknown,
+): Map<string, StoredDirectoryModelDefault> {
+  const out = new Map<string, StoredDirectoryModelDefault>();
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+  for (const [cwd, value] of Object.entries(input as Record<string, unknown>)) {
+    if (!cwd || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const raw = value as Record<string, unknown>;
+    if (raw.followGlobal === true) {
+      out.set(cwd, { followGlobal: true, updatedAt: Date.now() });
+      continue;
+    }
+    const model = raw.model;
+    const reasoningEffort = raw.reasoningEffort;
+    if (model !== null && typeof model !== 'string') continue;
+    if (reasoningEffort !== null && typeof reasoningEffort !== 'string') continue;
+    out.set(cwd, {
+      model,
+      reasoningEffort,
+      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+    });
+  }
+  return out;
+}
+
+/** 规范化最近模型选择，拒绝无法解释的字段。 */
+function normalizeLastModelSelection(input: unknown): StoredLastModelSelection | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const raw = input as Record<string, unknown>;
+  const model = raw.model;
+  const reasoningEffort = raw.reasoningEffort;
+  if (model !== null && typeof model !== 'string') return undefined;
+  if (reasoningEffort !== null && typeof reasoningEffort !== 'string') return undefined;
+  return {
+    model,
+    reasoningEffort,
+    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+  };
 }
 
 function normalizeEntry(input: unknown): SessionCatalogEntry | undefined {

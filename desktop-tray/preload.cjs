@@ -43,6 +43,18 @@ function subscribeClear(callback) {
   return () => ipcRenderer.removeListener('logs:clear', listener);
 }
 
+/**
+ * 注册网页端地址推送监听，并返回取消监听函数。
+ *
+ * @param {Function} callback 收到控制台地址时回调。
+ * @returns {Function} 取消监听的清理函数。
+ */
+function subscribeConsoleUrl(callback) {
+  const listener = (_event, url) => callback(url);
+  ipcRenderer.on('console:url', listener);
+  return () => ipcRenderer.removeListener('console:url', listener);
+}
+
 // 暴露给渲染进程的 API 只包含当前日志窗口需要的方法。
 contextBridge.exposeInMainWorld('trayApi', {
   start: () => ipcRenderer.invoke('bridge:start'),
@@ -57,4 +69,5 @@ contextBridge.exposeInMainWorld('trayApi', {
   onLog: subscribeLog,
   onState: subscribeState,
   onClear: subscribeClear,
+  onConsoleUrl: subscribeConsoleUrl,
 });

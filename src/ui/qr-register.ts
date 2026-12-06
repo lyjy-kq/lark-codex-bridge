@@ -101,17 +101,28 @@ export async function startQrRegistration(rootDir?: string): Promise<{
       .then(async (result) => {
         const tenant: TenantBrand = result.user_info?.tenant_brand ?? 'feishu';
         session.app = { appId: result.client_id, appSecret: result.client_secret, tenant };
-        // Fetch the app/bot name and derive a profile-name suggestion.
-        const info = await validateAppCredentials(result.client_id, result.client_secret, tenant).catch(
-          () => undefined,
+        // 先校验应用能否换取 token，再让用户确认创建 profile。
+        // 21001/10014 这类错误必须在这里拦住，否则会写出一个永远启动不了的配置。
+        const check = await validateAppCredentials(result.client_id, result.client_secret, tenant).catch(
+          (err) => ({ ok: false as const, reason: err instanceof Error ? err.message : String(err) }),
         );
-        session.botName = info?.botName;
+        if (!check.ok) {
+          session.status = 'error';
+          session.error = `应用已创建，但凭证校验失败：${check.reason ?? '未知原因'}`;
+          log.warn('ui', 'qr-register-credential-invalid', {
+            appId: result.client_id,
+            err: session.error,
+          });
+          return;
+        }
+        // 校验通过后再取应用名，推导 profile 名称。
+        session.botName = check.botName;
         const existing = new Set(
           Object.keys((await loadRootConfig(resolveAppPaths({ rootDir }).configFile))?.profiles ?? {}),
         );
-        session.suggestedProfile = uniqueProfileName(sanitizeProfileName(info?.botName ?? ''), existing);
+        session.suggestedProfile = uniqueProfileName(sanitizeProfileName(check.botName ?? ''), existing);
         session.status = 'scanned';
-        log.info('ui', 'qr-register-scanned', { appId: result.client_id, botName: info?.botName });
+        log.info('ui', 'qr-register-scanned', { appId: result.client_id, botName: check.botName });
       })
       .catch((err) => {
         session.status = 'error';
@@ -154,6 +165,10 @@ export async function finishQrRegistration(
   if (s.status === 'done' && s.profile) return { profile: s.profile };
   if (s.status === 'error') throw new HttpError(400, s.error ?? '扫码创建失败');
   if (!s.app) throw new HttpError(409, '尚未完成扫码');
+
+  // 防二次篡改/状态过期：落盘前再校验一次，避免保存不可用的凭证。
+  const check = await validateAppCredentials(s.app.appId, s.app.appSecret, s.app.tenant);
+  if (!check.ok) throw new HttpError(400, `应用凭证校验失败：${check.reason ?? '未知原因'}`);
 
   const agentKind: AgentKind = fv.agentKind === 'codex' ? 'codex' : 'claude';
   const profile = String(fv.profile ?? '').trim() || s.suggestedProfile || agentKind;

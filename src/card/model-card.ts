@@ -1,12 +1,11 @@
 /**
- * 本文件负责生成 Codex 模型与推理强度的交互选择卡片。
+ * 本文件生成极简的 Codex 模型设置卡片。
  *
- * 卡片从 app-server 返回的模型目录动态构建按钮，用户点击即可复用
- * `/model` 的现有校验与持久化流程，无需手工输入模型或强度参数。
+ * 卡片保留当前设置/默认设置摘要、模型/推理强度/应用范围三个下拉框
+ * 和一个应用按钮，不罗列模型说明或逐个强度按钮。
  */
 
 import type { NativeModelSummary } from '../agent/native-commands';
-import { DEFAULT_MODEL } from '../agent/models';
 
 /** 描述渲染 Codex 模型选择卡片需要的运行时状态。 */
 export interface CodexModelCardOptions {
@@ -16,235 +15,145 @@ export interface CodexModelCardOptions {
   currentModel: string;
   /** 当前会话实际生效的推理强度。 */
   currentReasoningEffort: string;
-  /** 当前会话是否已有可更新设置的 Codex thread。 */
-  canSwitch: boolean;
+  /** 全局默认模型的展示文本。 */
+  globalDefaultLabel: string;
+  /** 当前目录默认模型的展示文本，例如“跟随全局”。 */
+  directoryDefaultLabel: string;
+  /** 应用范围下拉框的初始值；没有 thread 时默认选目录默认。 */
+  initialScope?: 'thread' | 'directory' | 'global' | 'directory-follow';
   /** 卡片顶部需要展示的成功、失败或提示信息。 */
   notice?: string;
 }
 
-/** 描述卡片中单个模型操作按钮的渲染信息。 */
-interface ModelButtonSpec {
-  /** 按钮上展示给用户的简短文本。 */
-  text: string;
-  /** 点击后作为 `/model` 参数转发的完整参数字符串；省略表示仅刷新卡片。 */
-  arg?: string;
-  /** 是否以主按钮样式突出当前选中的设置。 */
-  primary?: boolean;
+/** select_static 的单个下拉选项。 */
+interface SelectOption {
+  text: { tag: 'plain_text'; content: string };
+  value: string;
 }
 
-/** 每一行最多渲染的模型操作按钮数量，避免窄屏客户端挤压按钮。 */
-const BUTTONS_PER_ROW = 4;
+/** 已知推理强度的展示顺序，未知值排在最后。 */
+const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 /**
- * 构造包含模型、推理强度和恢复默认操作的 CardKit 2.0 卡片。
+ * 构造极简的 Codex 模型选择卡片。
  *
- * @param options 模型目录、当前设置与可切换状态。
+ * @param options 模型目录、当前设置与可选提示。
  * @returns 可直接发送或更新的飞书 CardKit 2.0 卡片对象。
  */
 export function codexModelCard(options: CodexModelCardOptions): object {
   const visibleModels = options.models.filter((model) => !model.hidden);
+  if (visibleModels.length === 0) {
+    return cardShell([{ tag: 'markdown', content: 'Codex 当前没有返回可选择的模型。' }]);
+  }
+
+  // 模型下拉框沿用 app-server 的原生 ID，避免把展示名当作参数传回。
+  const modelOptions: SelectOption[] = visibleModels.map((model) => ({
+    text: { tag: 'plain_text', content: modelChoiceLabel(model) },
+    value: model.id,
+  }));
+  const currentModelOption =
+    modelOptions.find((option) => option.value === options.currentModel)?.value ??
+    modelOptions[0]?.value;
+
+  // 推理强度是多个模型能力的并集；用户选中后再由 /model 校验是否支持。
+  const effortValues = collectEfforts(visibleModels);
+  const effortOptions: SelectOption[] = [
+    { text: { tag: 'plain_text', content: '模型默认' }, value: 'default' },
+    ...effortValues.map((effort): SelectOption => ({
+      text: { tag: 'plain_text', content: effort },
+      value: effort,
+    })),
+  ];
+  const currentEffortOption =
+    effortOptions.find((option) => option.value === options.currentReasoningEffort)?.value ??
+    'default';
+
   const elements: object[] = [
+    { tag: 'markdown', content: summaryContent(options) },
     {
-      tag: 'markdown',
-      content: overviewContent(options),
+      tag: 'form',
+      name: 'codex_model_form',
+      elements: [
+        {
+          tag: 'select_static',
+          name: 'model',
+          ...(currentModelOption ? { initial_option: currentModelOption } : {}),
+          options: modelOptions,
+        },
+        {
+          tag: 'select_static',
+          name: 'reasoning_effort',
+          initial_option: currentEffortOption,
+          options: effortOptions,
+        },
+        {
+          tag: 'select_static',
+          name: 'scope',
+          initial_option: options.initialScope ?? 'thread',
+          options: [
+            { text: { tag: 'plain_text', content: '仅当前会话' }, value: 'thread' },
+            { text: { tag: 'plain_text', content: '设为目录默认' }, value: 'directory' },
+            { text: { tag: 'plain_text', content: '设为全局默认' }, value: 'global' },
+            {
+              text: { tag: 'plain_text', content: '目录跟随全局' },
+              value: 'directory_follow',
+            },
+          ],
+        },
+        {
+          tag: 'button',
+          text: { tag: 'plain_text', content: '应用' },
+          type: 'primary',
+          form_action_type: 'submit',
+          behaviors: [{ type: 'callback', value: { cmd: 'model' } }],
+        },
+      ],
     },
   ];
-
-  if (visibleModels.length === 0) {
-    elements.push({ tag: 'hr' });
-    elements.push({ tag: 'markdown', content: 'Codex 当前没有返回可选择的模型。' });
-    return cardShell(elements);
-  }
-
-  elements.push({ tag: 'hr' });
-  for (const model of visibleModels) {
-    const current = isCurrentModel(model, options.currentModel);
-    elements.push({
-      tag: 'markdown',
-      content: modelContent(model, current),
-    });
-
-    if (options.canSwitch) {
-      for (const row of splitButtonRows(modelButtons(model, current, options.currentReasoningEffort))) {
-        elements.push(buttonRow(row));
-      }
-    }
-  }
-
-  if (options.canSwitch) {
-    elements.push({ tag: 'hr' });
-    elements.push({ tag: 'markdown', content: '**恢复默认设置**' });
-    elements.push(
-      buttonRow([
-        { text: '恢复模型默认', arg: DEFAULT_MODEL },
-        { text: '恢复强度默认', arg: `effort ${DEFAULT_MODEL}` },
-        { text: '全部恢复默认', arg: `${DEFAULT_MODEL} ${DEFAULT_MODEL}` },
-        { text: '刷新', primary: false },
-      ]),
-    );
-  }
 
   return cardShell(elements);
 }
 
 /**
- * 生成卡片顶部的当前设置、可操作状态和可选反馈文案。
+ * 生成卡片顶部的一行当前设置。
  *
  * @param options 模型卡片的完整运行时状态。
  * @returns 可作为 CardKit Markdown 元素内容的文本。
  */
-function overviewContent(options: CodexModelCardOptions): string {
-  const lines = [
-    '🤖 **Codex 模型与推理强度**',
-    '',
-    `当前模型：\`${escapeCode(options.currentModel)}\``,
-    `当前推理强度：\`${escapeCode(options.currentReasoningEffort)}\``,
-    '',
-    options.canSwitch
-      ? '点击目标模型下的推理强度即可立即切换，无需输入命令。'
-      : '请先发送一条任务创建 Codex thread；创建后即可在本卡片中切换。',
-  ];
-
-  if (options.notice) {
-    lines.push('', `> ${escapeMarkdown(options.notice)}`);
-  }
+function summaryContent(options: CodexModelCardOptions): string {
+  const current =
+    `当前模型：\`${escapeCode(options.currentModel)}\`` +
+    ` · 当前推理强度：\`${escapeCode(options.currentReasoningEffort)}\``;
+  const defaults =
+    `目录默认：\`${escapeCode(options.directoryDefaultLabel)}\`` +
+    ` · 全局默认：\`${escapeCode(options.globalDefaultLabel)}\``;
+  const lines = [current, defaults];
+  if (options.notice) lines.push(`> ${escapeMarkdown(options.notice)}`);
   return lines.join('\n');
 }
 
-/**
- * 生成单个模型的名称、标识、描述和能力说明。
- *
- * @param model 需要展示的原生模型摘要。
- * @param current 该模型是否为当前会话正在使用的模型。
- * @returns 可作为 CardKit Markdown 元素内容的文本。
- */
-function modelContent(model: NativeModelSummary, current: boolean): string {
-  const currentMark = current ? ' · **当前使用**' : '';
-  const defaultMark = model.isDefault ? ' · 默认模型' : '';
-  const description = model.description ? `\n${escapeMarkdown(model.description)}` : '';
-  return (
-    `**${escapeMarkdown(model.displayName ?? model.id)}**${currentMark}${defaultMark}\n` +
-    `模型 ID：\`${escapeCode(model.id)}\`\n` +
-    `支持推理：${formatEfforts(model)}${description}`
-  );
+/** 生成下拉框中的模型展示文本。 */
+function modelChoiceLabel(model: NativeModelSummary): string {
+  const name = model.displayName ?? model.id;
+  return model.isDefault ? `${name}（默认）` : name;
 }
 
-/**
- * 根据模型支持的能力生成“模型默认”和具体推理强度按钮。
- *
- * @param model 需要生成操作按钮的原生模型摘要。
- * @param current 该模型是否为当前会话正在使用的模型。
- * @param currentReasoningEffort 当前会话实际生效的推理强度。
- * @returns 按照模型能力排列的按钮描述列表。
- */
-function modelButtons(
-  model: NativeModelSummary,
-  current: boolean,
-  currentReasoningEffort: string,
-): ModelButtonSpec[] {
-  const defaultLabel = model.defaultReasoningEffort
-    ? `默认（${model.defaultReasoningEffort}）`
-    : '模型默认';
-  const defaultSelected =
-    current &&
-    model.defaultReasoningEffort !== undefined &&
-    currentReasoningEffort === model.defaultReasoningEffort;
-  const buttons: ModelButtonSpec[] = [
-    {
-      text: defaultSelected ? `✓ ${defaultLabel}` : defaultLabel,
-      arg: `${model.id} ${DEFAULT_MODEL}`,
-      primary: defaultSelected,
-    },
-  ];
-
-  for (const effort of model.supportedReasoningEfforts ?? []) {
-    const selected = current && currentReasoningEffort === effort.reasoningEffort;
-    buttons.push({
-      text: selected ? `✓ ${effort.reasoningEffort}` : effort.reasoningEffort,
-      arg: `${model.id} ${effort.reasoningEffort}`,
-      primary: selected,
-    });
+/** 汇总所有可见模型支持的推理强度并按稳定顺序去重。 */
+function collectEfforts(models: NativeModelSummary[]): string[] {
+  const values = new Set<string>();
+  for (const model of models) {
+    for (const effort of model.supportedReasoningEfforts ?? []) {
+      values.add(effort.reasoningEffort);
+    }
   }
-  return buttons;
-}
-
-/**
- * 将数量不定的按钮按适合飞书窄屏显示的行数分组。
- *
- * @param buttons 尚未分行的按钮描述列表。
- * @returns 每个子数组代表卡片中的一行按钮。
- */
-function splitButtonRows(buttons: ModelButtonSpec[]): ModelButtonSpec[][] {
-  const rows: ModelButtonSpec[][] = [];
-  for (let index = 0; index < buttons.length; index += BUTTONS_PER_ROW) {
-    rows.push(buttons.slice(index, index + BUTTONS_PER_ROW));
-  }
-  return rows;
-}
-
-/**
- * 将一行按钮描述转换为 CardKit 2.0 的列布局元素。
- *
- * @param buttons 同一行内需要展示的按钮描述。
- * @returns 可放入卡片 body 的列布局对象。
- */
-function buttonRow(buttons: ModelButtonSpec[]): object {
-  return {
-    tag: 'column_set',
-    flex_mode: 'flow',
-    horizontal_spacing: 'small',
-    columns: buttons.map((button) => ({
-      tag: 'column',
-      width: 'auto',
-      elements: [callbackButton(button)],
-    })),
-  };
-}
-
-/**
- * 创建一个会将参数回送至 `/model` 命令处理器的 CardKit 按钮。
- *
- * @param spec 按钮文字、参数和主次样式。
- * @returns 可放入 CardKit 列元素的按钮对象。
- */
-function callbackButton(spec: ModelButtonSpec): object {
-  return {
-    tag: 'button',
-    text: { tag: 'plain_text', content: spec.text },
-    ...(spec.primary ? { type: 'primary' } : {}),
-    behaviors: [
-      {
-        type: 'callback',
-        value: {
-          cmd: 'model',
-          ...(spec.arg ? { arg: spec.arg } : {}),
-        },
-      },
-    ],
-  };
-}
-
-/**
- * 判断模型摘要是否对应当前会话的实际模型标识。
- *
- * @param model 待比较的原生模型摘要。
- * @param currentModel 当前会话保存的模型标识。
- * @returns 两者匹配时返回 true。
- */
-function isCurrentModel(model: NativeModelSummary, currentModel: string): boolean {
-  return model.id === currentModel || model.model === currentModel;
-}
-
-/**
- * 格式化模型支持的推理强度列表。
- *
- * @param model 需要读取推理强度能力的原生模型摘要。
- * @returns 面向卡片 Markdown 展示的推理强度文本。
- */
-function formatEfforts(model: NativeModelSummary): string {
-  const efforts = model.supportedReasoningEfforts ?? [];
-  if (efforts.length === 0) return '未返回可用强度';
-  return efforts.map((effort) => `\`${escapeCode(effort.reasoningEffort)}\``).join('、');
+  return [...values].sort((left, right) => {
+    const leftIndex = EFFORT_ORDER.indexOf(left.toLowerCase());
+    const rightIndex = EFFORT_ORDER.indexOf(right.toLowerCase());
+    if (leftIndex === -1 && rightIndex === -1) return left.localeCompare(right);
+    if (leftIndex === -1) return 1;
+    if (rightIndex === -1) return -1;
+    return leftIndex - rightIndex;
+  });
 }
 
 /**

@@ -37,6 +37,7 @@ import {
   buildServerRequestResponse,
   buildThreadRequest,
   buildTurnInterruptRequest,
+  buildTurnSteerRequest,
   buildTurnStartRequest,
   isMissingCodexThreadError,
   isJsonRpcResponse,
@@ -624,6 +625,19 @@ export class CodexAppServerAdapter implements AgentAdapter {
         },
         this.defaultStopGraceMs,
       ),
+      steer: async (input) => {
+        if (!threadId) throw new Error('codex thread is not ready for steering');
+        if (!turnId) throw new Error('codex turn is not ready for steering');
+        if (connection.isClosed()) throw new Error('codex app-server connection is closed');
+        const request = buildTurnSteerRequest(
+          0,
+          threadId,
+          turnId,
+          input.prompt,
+          input.images ?? [],
+        );
+        await connection.request(request.method, request.params);
+      },
       stop: async () => {
         if (connection.isClosed()) return;
         stopReason = 'interrupted';

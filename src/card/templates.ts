@@ -149,13 +149,34 @@ export interface ResumeEntry {
   current?: boolean;
 }
 
-export function resumeCard(cwd: string, entries: ResumeEntry[]): object {
+export interface ResumeCardOptions {
+  /** 是否跨目录展示 Codex 全部会话。 */
+  allCwds?: boolean;
+  /** 卡片底部的操作提示。 */
+  hint?: string;
+}
+
+export function resumeCard(
+  cwd: string,
+  entries: ResumeEntry[],
+  options: ResumeCardOptions = {},
+): object {
   const elements: object[] = [];
-  elements.push(divMd(`当前 cwd：\`${escapeCode(cwd)}\``));
+  elements.push(
+    divMd(
+      options.allCwds
+        ? '🌐 **全部 Codex 历史会话（跨目录）**'
+        : `当前 cwd：\`${escapeCode(cwd)}\``,
+    ),
+  );
 
   if (entries.length === 0) {
     elements.push(HR);
     elements.push(divMd('此 cwd 下没有历史会话。'));
+    if (options.hint) {
+      elements.push(HR);
+      elements.push(divMd(options.hint));
+    }
     return shell('🔁 恢复历史会话', elements);
   }
 
@@ -181,6 +202,10 @@ export function resumeCard(cwd: string, entries: ResumeEntry[]): object {
     if (i < entries.length - 1) elements.push(HR);
   });
 
+  if (options.hint) {
+    elements.push(HR);
+    elements.push(divMd(options.hint));
+  }
   return shell('🔁 恢复历史会话', elements);
 }
 
@@ -192,12 +217,13 @@ export function helpCard(agentName = 'Agent', options: { codex?: boolean } = {})
         '',
         '**Codex 原生命令**',
         '- `/clear` — 清空当前会话，并让下一条任务创建新的 Codex thread',
-        '- `/model` — 查看当前模型、推理强度和可用选项；`/model <模型 ID> [推理强度]` 切换；`/model effort <推理强度>` 只切换推理强度；使用 `default` 恢复默认',
+        '- `/model` — 极简模型卡片；应用范围可选「仅当前会话 / 目录默认 / 全局默认 / 目录跟随全局」。目录默认优先于全局默认；也可用 `/model global ...`、`/model dir ...` 文本命令',
         '- `/goal` — 查看目标；`/goal <目标>` 设置；`/goal clear` 清除',
         '',
         '**项目与角色（管理员）**',
         '- `/project list` — 列出已登记项目',
         '- `/project add <名称> <绝对路径>` — 登记本地项目目录',
+  '- `/project delete <名称> confirm` — 永久删除项目及目录内容',
         '- `/project open <名称> [绝对路径]` — 创建项目群并绑定项目',
         '- `/project bind <名称>` — 将当前群绑定到项目',
         '- `/project status` — 查看当前项目、目录、角色和 thread',
@@ -214,7 +240,7 @@ export function helpCard(agentName = 'Agent', options: { codex?: boolean } = {})
         '',
         '- `/new` 或 `/reset` — 清空当前聊天会话',
         '- `/new chat [名称]` — 新建群聊和会话，并邀请当前用户',
-        '- `/resume [N]` — 查看最近 N 条可恢复会话（默认 5 条）',
+        '- `/resume [all|here] [N]` — 查看最近 N 条可恢复会话；Codex 默认跨目录，`here` 只看当前目录',
         '- `/resume use <候选 ID>` — 恢复 `/resume` 列出的会话',
         ...codexCommands,
         '- `/cd <绝对路径>` — 切换工作目录并重置会话（管理员）；项目群请用 `/project bind`',
@@ -222,6 +248,12 @@ export function helpCard(agentName = 'Agent', options: { codex?: boolean } = {})
         '- `/ws save <名称>` — 保存当前工作目录（管理员）',
         '- `/ws use <名称>` — 切换到已保存的工作目录并重置会话（管理员）',
         '- `/ws remove <名称>` — 删除命名工作目录（管理员；别名 `/ws rm`）',
+        '',
+        '**文件与云盘（管理员）**',
+        '- `/files`（别名 `/file`）— 打开单卡片文件浏览器；输入相对路径或文件名直接跳转',
+        '- `/files <相对路径>` — 直接查看文件或目录',
+        '- `/files upload <相对路径>` — 保存到云盘项目文件夹（同名原地更新）',
+        '- 云盘保存需要 `/config` 开启「允许用户身份」并完成 lark-cli 云盘授权',
         '',
         '**状态与运行控制**',
         '- `/status` — 查看 profile、agent、目录、会话、权限和运行状态',
@@ -238,7 +270,7 @@ export function helpCard(agentName = 'Agent', options: { codex?: boolean } = {})
         '**账号与配置（管理员）**',
         '- `/account` — 查看当前飞书应用信息',
         '- `/account change` — 修改 App ID、App Secret 并重连',
-        '- `/config` — 打开配置卡片，调整回复方式、工具展示、权限和 lark-cli 身份',
+        '- `/config` — 打开配置卡片，调整回复方式、工具展示、权限和 lark-cli 身份策略',
         '- `/doctor [描述]` — 运行低敏诊断；可附上问题现象',
         '',
         '**访问控制（管理员）**',

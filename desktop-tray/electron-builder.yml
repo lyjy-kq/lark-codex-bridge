@@ -4,6 +4,9 @@ appId: ai.lark-channel-bridge.tray
 productName: LarkChannelBridge
 asar: true
 npmRebuild: false
+# Electron 二进制下载源：国内镜像，避免 GitHub 下载过慢
+electronDownload:
+  mirror: https://npmmirror.com/mirrors/electron/
 directories:
   output: release/exe
   buildResources: desktop-tray/assets
@@ -18,9 +21,14 @@ extraResources:
   - from: desktop-tray/build/bridge-cli.cjs
     to: bridge/bridge-cli.cjs
 win:
+  # 只保留中英文语言包，减少打包体积和压缩时间。
+  electronLanguages:
+    - zh-CN
+    - en-US
   target:
     - target: portable
       arch:
         - x64
   icon: desktop-tray/assets/icon.ico
   requestedExecutionLevel: asInvoker
+

@@ -56,6 +56,11 @@ export interface AgentRunOptions {
 export interface AgentRun {
   readonly runId: string;
   readonly events: AsyncIterable<AgentEvent>;
+  /**
+   * 在当前正在执行的回合中追加用户输入（Codex 的 steer 能力）。
+   * 不支持 steer 或当前回合尚未就绪时抛错，调用方回退到排队。
+   */
+  steer?(input: { prompt: string; images?: readonly string[] }): Promise<void>;
   stop(): Promise<void>;
   /**
    * Wait up to `timeoutMs` for the agent process to exit on its own.

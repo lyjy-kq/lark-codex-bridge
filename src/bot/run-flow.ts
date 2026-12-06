@@ -71,6 +71,12 @@ export type StartRunFlowResult =
       policy: RunPolicyAllow;
       cwdRealpath: string;
       resumeFrom?: string;
+      /** 本次运行实际使用的模型；undefined 表示未显式指定。 */
+      model?: string;
+      /** 本次运行实际使用的推理强度；undefined 表示跟随模型默认。 */
+      reasoningEffort?: string;
+      /** 新 thread 是否应把本次 model/effort 固定到 catalog。 */
+      inheritModelSelection?: boolean;
     }
   | {
       ok: false;
@@ -92,6 +98,10 @@ export interface RecordRunSessionEventInput {
   projectRoute?: ProjectRoute;
   /** 保存项目角色 thread 的项目注册表。 */
   projectStore?: ProjectStore;
+  /** 新 thread 实际使用的模型；null 表示显式使用代理默认模型。 */
+  model?: string | null;
+  /** 新 thread 实际使用的推理强度；null 表示跟随模型默认。 */
+  reasoningEffort?: string | null;
 }
 
 /** 描述一次运行结束后需要持久化的会话摘要。 */
@@ -209,6 +219,21 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     resumeFrom = undefined;
   }
 
+  // 新 thread 的默认模型优先级：目录默认 > 全局默认 > profile 配置。
+  // 目录默认设置为 followGlobal 时直接落到全局默认。
+  const directoryDefault =
+    input.capability.agentId === 'codex' && !threadId
+      ? input.sessionCatalog?.getDirectoryModelSelection(workspace.cwdRealpath)
+      : undefined;
+  const concreteDirectoryDefault =
+    directoryDefault && !('followGlobal' in directoryDefault)
+      ? directoryDefault
+      : undefined;
+  const lastCodexSelection =
+    input.capability.agentId === 'codex' && !threadId
+      ? concreteDirectoryDefault ?? input.sessionCatalog?.getLastModelSelection()
+      : undefined;
+
   const configuredModel =
     input.capability.agentId === 'codex' && catalogEntry?.agentId === 'codex'
       ? catalogEntry.threadModel !== undefined
@@ -232,7 +257,9 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     catalogEntry?.agentId === 'codex' &&
     catalogEntry.threadModel !== undefined
       ? catalogEntry.threadModel ?? undefined
-      : resolveModelArg(input.profileConfig.agentKind, configuredModel);
+      : lastCodexSelection
+        ? lastCodexSelection.model ?? undefined
+        : resolveModelArg(input.profileConfig.agentKind, configuredModel);
   const configuredReasoningEffort =
     input.capability.agentId === 'codex' &&
     catalogEntry?.agentId === 'codex' &&
@@ -249,7 +276,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   const reasoningEffort =
     input.projectRoute && !forceFreshThread && projectRoleThread
       ? projectReasoningEffort
-      : configuredReasoningEffort;
+      : configuredReasoningEffort ?? lastCodexSelection?.reasoningEffort ?? undefined;
 
   let execution: RunExecution;
   try {
@@ -299,6 +326,12 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     policy,
     cwdRealpath: workspace.cwdRealpath,
     ...(resumeFrom ? { resumeFrom } : {}),
+    // model/effort 同时用于流式卡片的“当前模型/强度”徽标；
+    // inheritModelSelection 仅在新建 thread 继承上次 /model 选择时为 true，
+    // 调用方收到 thread 事件后才会把它写进 catalog。
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(lastCodexSelection ? { inheritModelSelection: true } : {}),
   };
 }
 
@@ -329,6 +362,21 @@ export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
         input.projectRoute.role,
         input.event.threadId,
       );
+      // setRoleThread 会把新 thread 的旧覆盖清空，再写入本次继承的设置。
+      if (input.model !== undefined) {
+        input.projectStore.setRoleModel(
+          input.projectRoute.project.id,
+          input.projectRoute.role,
+          input.model,
+        );
+      }
+      if (input.reasoningEffort !== undefined) {
+        input.projectStore.setRoleReasoningEffort(
+          input.projectRoute.project.id,
+          input.projectRoute.role,
+          input.reasoningEffort,
+        );
+      }
     }
     input.sessionCatalog?.upsertActive({
       scopeId: input.scopeId,
@@ -336,6 +384,10 @@ export function recordRunSessionEvent(input: RecordRunSessionEventInput): void {
       cwdRealpath: input.policy.cwdRealpath,
       policyFingerprint: input.policy.policyFingerprint,
       threadId: input.event.threadId,
+      ...(input.model !== undefined ? { threadModel: input.model } : {}),
+      ...(input.reasoningEffort !== undefined
+        ? { threadReasoningEffort: input.reasoningEffort }
+        : {}),
     });
     // 只有收到 thread 系统事件才确认新 thread 已经创建；如果启动失败，
     // 该标记会保留到下一条消息，避免失败后恢复旧上下文。

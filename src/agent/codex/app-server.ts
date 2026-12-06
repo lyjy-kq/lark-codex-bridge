@@ -212,6 +212,39 @@ export function buildTurnStartRequest(
   };
 }
 
+/**
+ * 构造向正在执行的 Codex 回合追加用户输入的请求。
+ *
+ * `expectedTurnId` 是 app-server 的并发保护：只有当前活动 turn 与它
+ * 一致时才会接收 steer，避免消息被注入到已经结束或替换掉的回合。
+ */
+export function buildTurnSteerRequest(
+  requestId: JsonRpcId,
+  threadId: string,
+  expectedTurnId: string,
+  prompt: string,
+  imagePaths: readonly string[] = [],
+): JsonRpcRequest {
+  return {
+    id: requestId,
+    method: 'turn/steer',
+    params: {
+      threadId,
+      expectedTurnId,
+      input: [
+        {
+          type: 'text',
+          text: prompt,
+        },
+        ...imagePaths.map((path) => ({
+          type: 'localImage',
+          path,
+        })),
+      ],
+    },
+  };
+}
+
 /** 构造中断正在运行回合的请求。 */
 export function buildTurnInterruptRequest(
   requestId: JsonRpcId,

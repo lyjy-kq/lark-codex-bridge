@@ -6,10 +6,10 @@
  * 精简的日志查看窗口。
  */
 
-const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage, dialog } = require('electron');
 const { spawn, execFile } = require('node:child_process');
 const { existsSync } = require('node:fs');
-const { mkdir, open, readdir, readFile, stat, writeFile } = require('node:fs/promises');
+const { mkdir, open, readdir, readFile, stat } = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
@@ -78,6 +78,8 @@ async function initTrayApp() {
   registerIpcHandlers();
   await mkdir(logsDir, { recursive: true }).catch(() => {});
   await loadLogHistory();
+  // 如果已有 supervisor 在运行，启动时就能拿到网页端地址，按钮无需等到日志输出。
+  await readConsoleUrl();
   flushPendingLogs();
   updateState();
 
@@ -281,10 +283,7 @@ async function startBridge() {
   });
 
   const child = spawn(process.execPath, [bridgeCli, 'run', '--web-ui'], {
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-    },
+    env: await createBridgeEnv(),
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -311,6 +310,10 @@ async function startBridge() {
     bridgeProcess = null;
     bridgeStarting = false;
     bridgeStopping = false;
+    // 控制台地址绑定在本次进程上；退出后重新从 sidecar 读取，
+    // 若另一台 supervisor 还活着则保留它的地址。
+    consoleUrl = null;
+    void readConsoleUrl().then(() => updateState());
     appendLog({
       level: 'system',
       phase: 'bridge',
@@ -651,26 +654,188 @@ async function openConsole() {
   await readConsoleUrl();
   if (!consoleUrl) {
     appendLog({
+      level: 'system',
+      phase: 'console',
+      event: '启动网页端',
+      message: '正在启动 bridge 以打开网页端...',
+    });
+    await startBridge();
+    await waitForConsoleUrl(15_000);
+  }
+  if (!consoleUrl) {
+    appendLog({
       level: 'warn',
       phase: 'console',
-      event: '控制台未就绪',
-      message: '控制台尚未就绪，请先确认 bridge 已启动。',
+      event: '网页端未就绪',
+      message: 'bridge 启动失败或尚未输出控制台地址，请查看日志。',
+    });
+    await dialog.showMessageBox({
+      type: 'warning',
+      title: '网页端未就绪',
+      message: '无法打开本地网页控制台',
+      detail:
+        'bridge 还没有成功启动。请先完成初始化，或检查日志中的错误后重试。',
+      buttons: ['打开日志目录', '知道了'],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    }).then((choice) => {
+      if (choice.response === 0) void openLogsDir();
     });
     return;
   }
-  await shell.openExternal(consoleUrl);
+  showConsoleInMainWindow(consoleUrl);
+}
+
+/**
+ * 等待 bridge 写出控制台地址（ui.json）。
+ *
+ * @param {number} timeoutMs 最长等待毫秒数。
+ * @returns {Promise<string|null>} 可用地址；超时或进程提前退出时返回 null。
+ */
+async function waitForConsoleUrl(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await readConsoleUrl();
+    if (consoleUrl) return consoleUrl;
+    if (!isBridgeRunning() && !bridgeStarting) return null;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  return consoleUrl;
+}
+
+/**
+ * 把网页端地址推给主窗口，在「日志 / 网页端」视图里内嵌显示。
+ *
+ * @param {string} url 带 token 的本地控制台地址。
+ */
+function showConsoleInMainWindow(url) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.show();
+  mainWindow.focus();
+  const send = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('console:url', url);
+    }
+  };
+  if (rendererReady) send();
+  else mainWindow.webContents.once('did-finish-load', send);
+}
+
+/**
+ * 判断进程是否仍然存活，用于过滤崩溃后残留的 ui.json。
+ *
+ * @param {number} pid 进程号。
+ * @returns {boolean} true 表示进程存在。
+ */
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
 }
 
 /**
  * 从 ui.json 读取控制台地址。
  */
 async function readConsoleUrl() {
+  let parsed;
   try {
     const uiFile = path.join(bridgeRootDir, 'ui.json');
-    const parsed = JSON.parse(await readFile(uiFile, 'utf8'));
-    if (parsed.url && parsed.token) consoleUrl = parsed.url;
+    parsed = JSON.parse(await readFile(uiFile, 'utf8'));
   } catch {
-    // 没有 sidecar 时保持旧地址，交由打开控制台逻辑提示用户。
+    // 没有 sidecar 时保留已有地址（可能来自 bridge stdout）。
+    return;
+  }
+  if (!parsed.url || !parsed.token) return;
+  // pid 已退出说明这是上次崩溃留下的旧地址，清掉避免打开失效页面。
+  if (typeof parsed.pid === 'number' && !isProcessAlive(parsed.pid)) {
+    consoleUrl = null;
+    return;
+  }
+  consoleUrl = parsed.url;
+}
+
+/**
+ * 把本机安装的 agent 路径注入 bridge 环境。
+ *
+ * Explorer 启动的托盘进程往往拿不到终端里额外注入的 PATH，
+ * 例如 Codex 安装在 %LOCALAPPDATA%\OpenAI\Codex\bin 下时 bridge 会误判为未安装。
+ *
+ * @returns {Promise<Record<string, string>>} 合并了 agent 路径的环境变量。
+ */
+async function createBridgeEnv() {
+  const env = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+  };
+  const [codexPath, claudePath] = await Promise.all([
+    findAgentBinary('codex'),
+    findAgentBinary('claude'),
+  ]);
+  if (codexPath && !env.LARK_CHANNEL_CODEX_BIN) {
+    env.LARK_CHANNEL_CODEX_BIN = codexPath;
+  }
+  if (claudePath && !env.LARK_CHANNEL_CLAUDE_BIN) {
+    env.LARK_CHANNEL_CLAUDE_BIN = claudePath;
+  }
+  return env;
+}
+
+/**
+ * 查找 agent 可执行文件：先查 PATH，再查常见安装目录。
+ *
+ * @param {'codex'|'claude'} kind agent 类型。
+ * @returns {Promise<string|null>} 绝对路径；找不到时返回 null。
+ */
+async function findAgentBinary(kind) {
+  const fromPath = await whereFirst(kind);
+  if (fromPath) return fromPath;
+
+  if (kind === 'codex') {
+    const binRoot = path.join(process.env.LOCALAPPDATA || '', 'OpenAI', 'Codex', 'bin');
+    try {
+      const entries = await readdir(binRoot, { withFileTypes: true });
+      const candidates = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const exePath = path.join(binRoot, entry.name, 'codex.exe');
+        if (!existsSync(exePath)) continue;
+        const info = await stat(exePath).catch(() => null);
+        candidates.push({ exePath, mtime: info?.mtimeMs ?? 0 });
+      }
+      // 多个版本目录时使用最近安装的那一个。
+      candidates.sort((a, b) => b.mtime - a.mtime);
+      if (candidates[0]) return candidates[0].exePath;
+      const direct = path.join(binRoot, 'codex.exe');
+      if (existsSync(direct)) return direct;
+    } catch {
+      // 目录不存在时继续走 npm 全局目录检查。
+    }
+  }
+
+  if (kind === 'claude') {
+    const npmCmd = path.join(process.env.APPDATA || '', 'npm', 'claude.cmd');
+    if (existsSync(npmCmd)) return npmCmd;
+  }
+  return null;
+}
+
+/**
+ * 用 where.exe 查 PATH 中的可执行文件。
+ *
+ * @param {string} command 命令名。
+ * @returns {Promise<string|null>} 第一个命中路径。
+ */
+async function whereFirst(command) {
+  try {
+    const result = await execFileAsync('where.exe', [command], { windowsHide: true });
+    const first = result.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
+    return first || null;
+  } catch {
+    return null;
   }
 }
 
@@ -685,60 +850,19 @@ function clearLogs() {
 }
 
 /**
- * 打开一个可见的终端用于首次扫码初始化。
+ * 打开初始化页面。
  *
- * bridge 在非交互进程里无法完成扫码，因此初始化时复用系统 Node 启动
- * 一个带交互终端的 `run` 命令。
+ * 不再依赖外部终端：bridge 在没有配置时也会以「初始化模式」启动本地
+ * 网页控制台，扫码和手动填写 App ID/App Secret 都在内嵌窗口里完成。
  */
 async function openInitialization() {
-  const nodePath = await findNodePath();
-  if (!nodePath) {
-    appendLog({
-      level: 'error',
-      phase: 'init',
-      event: '未找到 Node',
-      message: '未找到系统 Node.js，请安装 Node 20+ 后再初始化。',
-    });
-    return;
-  }
-
-  const bridgeCli = getBridgeCliPath();
-  const scriptPath = path.join(app.getPath('userData'), 'init-bridge.cmd');
-  const script = [
-    '@echo off',
-    `set "LARK_CHANNEL_HOME=${bridgeRootDir}"`,
-    `"${nodePath}" "${bridgeCli}" run`,
-    'pause',
-    '',
-  ].join('\r\n');
-
-  await writeFile(scriptPath, script, 'utf8');
-  const child = spawn(
-    'cmd.exe',
-    ['/c', 'start', '"Lark Channel Bridge 初始化"', 'cmd', '/k', `"${scriptPath}"`],
-    {
-      detached: true,
-      windowsHide: true,
-      stdio: 'ignore',
-    },
-  );
-  child.unref();
-}
-
-/**
- * 查找系统 Node.js 可执行文件。
- *
- * @returns {Promise<string|null>} Node 路径；找不到时返回 null。
- */
-async function findNodePath() {
-  if (process.env.LARK_CHANNEL_NODE) return process.env.LARK_CHANNEL_NODE;
-  try {
-    const result = await execFileAsync('where.exe', ['node'], { windowsHide: true });
-    const first = result.stdout.split(/\r?\n/).find((line) => line.trim());
-    return first?.trim() || null;
-  } catch {
-    return null;
-  }
+  appendLog({
+    level: 'system',
+    phase: 'init',
+    event: '初始化',
+    message: '正在打开初始化页面...',
+  });
+  await openConsole();
 }
 
 /**
@@ -788,12 +912,11 @@ function updateTrayMenu() {
       click: () => void openLogsDir(),
     },
     {
-      label: consoleUrl ? '打开控制台' : '打开控制台（未就绪）',
-      enabled: Boolean(consoleUrl),
+      label: '打开网页端',
       click: () => void openConsole(),
     },
     {
-      label: '初始化 / 扫码（终端）',
+      label: '初始化（扫码 / 手动填写）',
       click: () => void openInitialization(),
     },
     {

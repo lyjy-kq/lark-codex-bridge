@@ -11,6 +11,7 @@ import {
   Play,
   Power,
   Radio,
+  ScrollText,
   Search,
   Square,
   Terminal,
@@ -50,6 +51,10 @@ export function App() {
   const [filter, setFilter] = useState<LevelFilter>('all');
   /** 是否跟随新日志自动滚动到底部。 */
   const [autoScroll, setAutoScroll] = useState(true);
+  /** 当前主视图：日志或内嵌网页端。 */
+  const [view, setView] = useState<'logs' | 'console'>('logs');
+  /** 内嵌网页端地址（带 token）。 */
+  const [consoleUrl, setConsoleUrl] = useState<string | null>(null);
   /** bridge 运行状态。 */
   const [state, setState] = useState<TrayState>({
     running: false,
@@ -67,16 +72,25 @@ export function App() {
     });
     const offState = window.trayApi.onState((nextState) => {
       setState(nextState);
+      if (nextState.consoleUrl) setConsoleUrl(nextState.consoleUrl);
     });
     const offClear = window.trayApi.onClear(() => {
       setLogs([]);
     });
-    void window.trayApi.getState().then(setState).catch(() => {});
+    const offConsole = window.trayApi.onConsoleUrl((url) => {
+      setConsoleUrl(url);
+      setView('console');
+    });
+    void window.trayApi.getState().then((nextState) => {
+      setState(nextState);
+      if (nextState.consoleUrl) setConsoleUrl(nextState.consoleUrl);
+    }).catch(() => {});
 
     return () => {
       offLog();
       offState();
       offClear();
+      offConsole();
     };
   }, []);
 
@@ -133,7 +147,7 @@ export function App() {
       <Toolbar
         running={state.running}
         autostart={state.autostart}
-        consoleUrl={state.consoleUrl}
+        view={view}
         query={query}
         filter={filter}
         autoScroll={autoScroll}
@@ -142,12 +156,36 @@ export function App() {
         onToggleAutoScroll={() => setAutoScroll((value) => !value)}
         onToggleBridge={toggleBridge}
         onToggleAutoLaunch={toggleAutoLaunch}
+        onShowLogs={() => setView('logs')}
+        onShowConsole={() => {
+          if (consoleUrl) setView('console');
+          void window.trayApi.openConsole();
+        }}
       />
-      <LogList
-        entries={visibleLogs}
-        listRef={listRef}
-        onScroll={handleLogScroll}
-      />
+      {view === 'logs' ? (
+        <LogList
+          entries={visibleLogs}
+          listRef={listRef}
+          onScroll={handleLogScroll}
+        />
+      ) : (
+        <div className="console-view">
+          {consoleUrl ? (
+            <iframe
+              className="console-frame"
+              src={consoleUrl}
+              title="Lark Channel Bridge 网页端"
+            />
+          ) : (
+            <div className="log-empty">
+              <div className="log-empty-mark">
+                <ExternalLink size={22} />
+              </div>
+              <p>点击「网页端」启动控制台</p>
+            </div>
+          )}
+        </div>
+      )}
       <StatusBar
         running={state.running}
         logsDir={state.logsDir}
@@ -194,7 +232,7 @@ function TitleBar({ version }: { version: string }) {
 function Toolbar({
   running,
   autostart,
-  consoleUrl,
+  view,
   query,
   filter,
   autoScroll,
@@ -203,10 +241,12 @@ function Toolbar({
   onToggleAutoScroll,
   onToggleBridge,
   onToggleAutoLaunch,
+  onShowLogs,
+  onShowConsole,
 }: {
   running: boolean;
   autostart: boolean;
-  consoleUrl: string | null;
+  view: 'logs' | 'console';
   query: string;
   filter: LevelFilter;
   autoScroll: boolean;
@@ -215,6 +255,8 @@ function Toolbar({
   onToggleAutoScroll: () => void;
   onToggleBridge: () => void;
   onToggleAutoLaunch: () => void;
+  onShowLogs: () => void;
+  onShowConsole: () => void;
 }) {
   return (
     <div className="toolbar">
@@ -232,9 +274,15 @@ function Toolbar({
         />
         <ToolbarButton
           icon={ExternalLink}
-          label="控制台"
-          disabled={!consoleUrl}
-          onClick={() => void window.trayApi.openConsole()}
+          label="网页端"
+          tone={view === 'console' ? 'primary' : 'default'}
+          onClick={onShowConsole}
+        />
+        <ToolbarButton
+          icon={ScrollText}
+          label="日志"
+          tone={view === 'logs' ? 'primary' : 'default'}
+          onClick={onShowLogs}
         />
         <ToolbarButton
           icon={Terminal}
@@ -254,6 +302,7 @@ function Toolbar({
         />
       </div>
 
+      {view === 'logs' && (
       <div className="filter-group">
         <div className="search-box">
           <Search size={14} />
@@ -275,6 +324,7 @@ function Toolbar({
           自动滚动
         </button>
       </div>
+      )}
     </div>
   );
 }
